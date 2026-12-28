@@ -1,10 +1,9 @@
 # voice_module.py
 """
-PLUG-AND-PLAY DETACHABLE VOICE MODULE FOR JARVIS (V6.2 ZERO-LAG SYNC + INTENT ABORT)
-- Instant SSD Phrase Cache: Common confirmations ('Opening Notepad, sir.') play in 0.005s!
-- Smart Delayed Loading Voice: Instant 0.0s actions speak their result immediately without filler!
-- Mid-Flight Abort Hook: Saying 'Wait!' or barging in cancels any in-flight action immediately.
-- Queue Flush Guard: Drains stale mic frames after every turn so commands NEVER pile up in bursts.
+PLUG-AND-PLAY DETACHABLE VOICE MODULE FOR JARVIS (UNIFIED V6.4)
+- WeSpeaker ResNet-34 biometric lock + acoustic echo calibration + barge-in abort hook
+- SSD phrase cache + 110ms JARVIS HUD chime + beam_size=1 Whisper with hallucination guard
+- Aligned NUM_CTX=3584 with jarvis.py / lane4_gui.py so Spark keeps Ollama's KV cache warm
 """
 import os
 import re
@@ -36,7 +35,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 VOICEPRINT_FILE = os.path.join(BASE_DIR, "master_voiceprint_v4_neural.npz")
 ONNX_MODEL_PATH = os.path.join(BASE_DIR, "wespeaker_en_voxceleb_resnet34.onnx")
 LOADING_CACHE_DIR = os.path.join(BASE_DIR, "loading_voice_cache")
-OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
+OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
+DEFAULT_OLLAMA_MODEL = "SparkLLM/Spark-X2.6-4B:q4_k_m"
+NUM_CTX = 3584  # Match sandbox_brain.py / lane4_gui.py to prevent Ollama KV-cache evictions
 
 WESPEAKER_URLS = [
     "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/wespeaker_en_voxceleb_resnet34.onnx",
@@ -48,9 +49,10 @@ BLOCK_DURATION = 0.05  # 50ms frames
 BLOCK_SIZE = int(SAMPLE_RATE * BLOCK_DURATION)
 
 INDIAN_ACCENT_PROMPT = (
-    "Jarvis, Brave, Chrome, Edge, Notepad, Calculator, VS Code, YouTube, Amazon, Flipkart, Myntra, "
-    "kurta, Physics Wallah, PW, JEE, ESP32, AQI, air quality index, Delhi, New Delhi, Kolkata, Mumbai, "
-    "Bengaluru, Chennai, Hyderabad, weather, temperature, time, date, squared, plus, minus, integral."
+    "Jarvis, Brave, Chrome, Edge, Spotify, Gmail, Gemini, YouTube, Amazon, Flipkart, Myntra, "
+    "Notepad, Calculator, VS Code, Android Studio, Terminal, Bluetooth, Wi-Fi, brightness, dark mode, "
+    "Liked Songs, queue, playlist, Physics Wallah, PW, JEE, ESP32, kurta, AQI, Delhi, Kolkata, "
+    "weather, temperature, time, date, squared, plus, minus, integral, tan x, sin x."
 )
 
 WAKE_WORD_PATTERNS = [
@@ -81,23 +83,18 @@ LOADING_PHRASES = {
     ],
 }
 
-# Pre-cached instant reflex replies so 0.0s commands speak in 0.005s with zero internet delay!
+# Pre-cached short confirmations aligned with unified skills.py outputs for near-instant playback
 INSTANT_REFLEX_PHRASES = [
-    "DONE,",
-    "Opening brave, sir.",
-    "Opening notepad, sir.",
-    "Opening calculator, sir.",
-    "Opening youtube, sir.",
-    "Opening amazon, sir.",
-    "Closing notepad, sir.",
-    "Closing brave, sir.",
-    "Closing tab, sir.",
-    "Clearing other tabs, sir.",
-    "Previous tab, sir.",
-    "Next tab, sir.",
-    "Scrolling down.",
-    "Scrolling up.",
-    "Toggling media, sir.",
+    "Done.",
+    "Switched to next tab.",
+    "Switched to previous tab.",
+    "Closed current tab.",
+    "Opened new tab.",
+    "Refreshed page.",
+    "Toggled media playback.",
+    "Workstation locked.",
+    "Next media track.",
+    "Previous media track.",
     "Aborted, sir. Standing by.",
 ]
 
@@ -110,20 +107,6 @@ EMOTION_PROFILES = {
 }
 
 
-def is_zero_latency_reflex_query(q: str) -> bool:
-    """Returns True for 0.0s OS/Browser reflexes that should NOT play a loading phrase first."""
-    ql = (q or "").strip().lower()
-    if ql.startswith(("open ", "launch ", "start ", "close ", "scroll", "scrool", "glide", "go to ", "switch to ")):
-        return True
-    if any(p in ql for p in [
-        "previous tab", "next tab", "close tab", "close this", "delete this", "clear all",
-        "pause", "play", "go back", "refresh", "status report", "undo", "confirm", "cancel",
-        "add to cart", "buy now", "what time", "time is it", "what is the time", "today's date"
-    ]):
-        return True
-    return False
-
-
 def humanize_text_for_speech(text: str) -> str:
     t = (text or "").strip()
     t = re.sub(
@@ -133,7 +116,7 @@ def humanize_text_for_speech(text: str) -> str:
         flags=re.I,
     )
     t = re.sub(r"^\[LOADING\]\s*", "", t, flags=re.I)
-    t = re.sub(r"^Jarvis says:\s*", "", t, flags=re.I)
+    t = re.sub(r"^(?:Jarvis says|SUCCESS|ERROR|CONFIRMATION_REQUIRED|STOPPED):\s*", "", t, flags=re.I)
     t = re.sub(r"[*_`#~>]+", "", t)
     t = re.sub(r"\.\s*,", ",", t)
     t = re.sub(r"\.{2,}", ".", t)
@@ -154,7 +137,7 @@ def detect_user_emotion_and_style(user_text: str, current_style: str) -> str:
     if any(w in tl for w in [
         "i am sad", "i'm sad", "feeling sad", "feeling low", "feeling down", "depressed",
         "crying", "i am stressed", "i'm stressed", "anxious", "overwhelmed", "bad day",
-        "exhausted", "so tired", "feeling lonely", "upset", "disappointed"
+        "exhausted", "so tired", "feeling lonely", "upset", "disappointed",
     ]):
         return "empathetic"
     if any(w in tl for w in ["excited", "great news", "we did it", "awesome", "celebrate"]):
@@ -377,8 +360,7 @@ class IndustrialNeuralVoiceGuard:
                 full_clip = np.concatenate(recorded_chunks)
                 print(f"  ✅ Captured {len(full_clip)/SAMPLE_RATE:.1f}s of clean speech.")
                 return full_clip
-            else:
-                print("  ⚠️ Barely caught any voice! Let's try that sample once more.")
+            print("  ⚠️ Barely caught any voice! Let's try that sample once more.")
 
     def load_or_enroll(self, force_enroll: bool = False):
         if not force_enroll and os.path.exists(VOICEPRINT_FILE):
@@ -473,7 +455,6 @@ class IndustrialNeuralVoiceGuard:
             return False, user_sim, f"Speaker Echo Ignored (echo={echo_sim:.2f})"
 
         req_thresh = self.live_threshold if (in_live_session or has_wake_word) else self.wake_threshold
-
         if user_sim >= req_thresh:
             return True, user_sim, f"Verified (sim={user_sim:.2f} >= {req_thresh:.2f})"
         return False, user_sim, f"Unauthorized Voice Rejected (sim={user_sim:.2f} < {req_thresh:.2f})"
@@ -502,18 +483,40 @@ class JarvisVoiceMouth:
         self.loading_cache: dict[str, list[tuple[str, str]]] = {"normal": [], "empathetic": [], "whisper": []}
 
         self._prepare_loading_voice_cache()
+        self._init_ui_chime()
         threading.Thread(target=self._synthesis_worker_loop, daemon=True).start()
         threading.Thread(target=self._playback_worker_loop, daemon=True).start()
+
+    def _init_ui_chime(self):
+        """Synthesizes a subtle 110ms JARVIS HUD confirmation chime once on SSD."""
+        self.chime_sound = None
+        chime_path = os.path.join(LOADING_CACHE_DIR, "jarvis_hud_chime.wav")
+        try:
+            if not os.path.exists(chime_path):
+                sr = 24000
+                t = np.linspace(0, 0.11, int(sr * 0.11), endpoint=False, dtype=np.float32)
+                tone1 = np.sin(2 * np.pi * 880.0 * t) * np.exp(-t * 32.0)
+                tone2 = np.sin(2 * np.pi * 1318.5 * np.maximum(0.0, t - 0.035)) * np.exp(-np.maximum(0.0, t - 0.035) * 28.0) * (t >= 0.035)
+                wave = np.clip((0.35 * tone1 + 0.30 * tone2) * 32767.0, -32767, 32767).astype(np.int16)
+                wavfile.write(chime_path, sr, np.column_stack((wave, wave)))
+            self.chime_sound = pygame.mixer.Sound(chime_path)
+            self.chime_sound.set_volume(0.38)
+        except Exception:
+            self.chime_sound = None
+
+    def play_ui_chime(self):
+        try:
+            if getattr(self, "chime_sound", None) is not None:
+                self.chime_sound.play()
+        except Exception:
+            pass
 
     def _format_rate_and_pitch(self, emotion: str) -> tuple[str, str, float, str]:
         prof = EMOTION_PROFILES.get(emotion, EMOTION_PROFILES["normal"])
         total_rate = max(-50, min(60, self.user_rate_offset + prof["rate_delta"]))
-        rate_str = f"{total_rate:+d}%"
-        pitch_str = f"{prof['pitch_hz']:+d}Hz"
-        return rate_str, pitch_str, prof["volume"], prof["dsp"]
+        return f"{total_rate:+d}%", f"{prof['pitch_hz']:+d}Hz", prof["volume"], prof["dsp"]
 
     def _get_cached_phrase_path(self, sentence: str, rate_str: str, pitch_str: str, dsp_mode: str) -> str | None:
-        """Checks if a short spoken confirmation (<70 chars) is cached on SSD for 0.005s playback."""
         if len(sentence) > 70:
             return None
         key = f"{sentence.lower().strip()}_{rate_str}_{pitch_str}_{dsp_mode}"
@@ -523,7 +526,7 @@ class JarvisVoiceMouth:
 
     def _prepare_loading_voice_cache(self):
         os.makedirs(LOADING_CACHE_DIR, exist_ok=True)
-        print("⚡ [Loading Screen Audio] Verifying instant 'Thinking & Reflex Voice' cache...")
+        print("⚡ [Loading Screen Audio] Verifying instant 'Reflex Voice & HUD Chime' cache...")
         loop = asyncio.new_event_loop()
         for mood, phrases in LOADING_PHRASES.items():
             rate_str, pitch_str, _, dsp_mode = self._format_rate_and_pitch(mood)
@@ -542,7 +545,6 @@ class JarvisVoiceMouth:
                 if os.path.exists(cached_path):
                     self.loading_cache[mood].append((cached_path, phrase))
 
-        # Pre-cache common 0.0s reflex responses in background so 'Opening Brave, sir' has 0.0s latency!
         def _warm_reflex_cache():
             bg_loop = asyncio.new_event_loop()
             r_str, p_str, _, d_mode = self._format_rate_and_pitch("normal")
@@ -624,7 +626,6 @@ class JarvisVoiceMouth:
         emo = emotion or self.current_emotion
         rate_str, pitch_str, vol, dsp_mode = self._format_rate_and_pitch(emo)
 
-        # FAST-PATH SSD CACHE: If this short confirmation is already cached on disk, play in 0.005s!
         cached_path = self._get_cached_phrase_path(clean, rate_str, pitch_str, dsp_mode)
         if cached_path and os.path.exists(cached_path) and os.path.getsize(cached_path) > 256:
             if not self.is_speaking:
@@ -642,6 +643,9 @@ class JarvisVoiceMouth:
     def speak_turn_answer(self, full_text: str, gen_id: int, emotion: str | None = None):
         if gen_id != self.generation_id:
             return
+        if not full_text or not full_text.strip():
+            self.is_waiting_for_brain = False
+            return
         emo = emotion or self.current_emotion
         sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", (full_text or "").strip()) if s.strip()]
         if not sentences:
@@ -651,6 +655,8 @@ class JarvisVoiceMouth:
             self.enqueue_sentence(s, gen_id, emotion=emo)
 
     def speak_non_blocking(self, full_text: str, emotion: str = "normal"):
+        if not full_text or not full_text.strip():
+            return
         gen_id = self.start_new_turn(play_loading_phrase=False, emotion=emotion)
         self.speak_turn_answer(full_text, gen_id, emotion=emotion)
 
@@ -666,7 +672,6 @@ class JarvisVoiceMouth:
                 seq += 1
                 rate_str, pitch_str, vol, dsp_mode = self._format_rate_and_pitch(emo)
 
-                # Save short confirmations into persistent SSD cache so next time takes 0.005s!
                 cached_target = self._get_cached_phrase_path(sentence, rate_str, pitch_str, dsp_mode)
                 is_temp_file = cached_target is None
                 tmp_mp3 = cached_target if cached_target else os.path.join(
@@ -681,7 +686,7 @@ class JarvisVoiceMouth:
                     self.is_waiting_for_brain = False
                     self.audio_file_queue.put((gen_id, final_audio_path, sentence, vol, is_temp_file))
                 else:
-                    if is_temp_file and os.path.exists(tmp_mp3):
+                    if os.path.exists(tmp_mp3) and (is_temp_file or os.path.getsize(tmp_mp3) <= 256):
                         try:
                             os.remove(tmp_mp3)
                         except Exception:
@@ -762,15 +767,14 @@ class JarvisVoiceMouth:
                 self.is_speaking = False
 
 
-# =====================================================================
-# 5. PLUG-AND-PLAY VOICE PLUGIN CONTROLLER
-# =====================================================================
 class JarvisVoicePlugin:
     def __init__(
         self,
         external_command_handler: Callable[[str, int, str], None] | None = None,
         cancel_turn_callback: Callable[[], None] | None = None,
+        model_name: str | None = None,
     ):
+        self.model_name = model_name or DEFAULT_OLLAMA_MODEL
         self.bio_guard = IndustrialNeuralVoiceGuard(wake_threshold=0.32, live_threshold=0.26)
         self.bio_guard.load_or_enroll(force_enroll=False)
         self.mouth = JarvisVoiceMouth(bio_guard=self.bio_guard)
@@ -792,7 +796,7 @@ class JarvisVoicePlugin:
         print("[STT Ready] faster-whisper loaded.")
 
     def _flush_audio_queue(self):
-        """Drains any stale queued audio frames so 3 repeated commands NEVER pile up and fire in a burst!"""
+        """Drains stale queued audio frames so repeated commands don't pile up in a burst."""
         while not self.audio_queue.empty():
             try:
                 self.audio_queue.get_nowait()
@@ -830,47 +834,45 @@ class JarvisVoicePlugin:
 
     def _transcribe_clip(self, raw_audio_np: np.ndarray, is_barge_in: bool = False) -> str:
         boosted_audio = trim_and_normalize_speech(raw_audio_np, self.ambient_rms)
-        use_vad = False if is_barge_in else True
+        try:
+            from idle_coach import get_extra_vocab
+            extra = get_extra_vocab()
+        except Exception:
+            extra = ""
+        prompt = f"{INDIAN_ACCENT_PROMPT} {extra}".strip() if extra else INDIAN_ACCENT_PROMPT
+
         segments, _ = self.whisper.transcribe(
             boosted_audio,
             language="en",
-            initial_prompt=INDIAN_ACCENT_PROMPT,
-            beam_size=1,  # Greedy beam=1 cuts CPU transcription latency by 40%!
-            vad_filter=use_vad,
+            initial_prompt=prompt,
+            beam_size=1,
+            vad_filter=not is_barge_in,
             vad_parameters=dict(min_silence_duration_ms=220, speech_pad_ms=120),
             condition_on_previous_text=False,
             temperature=0.0,
         )
         valid_parts = []
         for seg in segments:
-            if seg.no_speech_prob > 0.55:
-                continue
-            if seg.avg_logprob < -0.95:
-                continue
-            if seg.compression_ratio > 2.2:
+            if seg.no_speech_prob > 0.55 or seg.avg_logprob < -0.95 or seg.compression_ratio > 2.2:
                 continue
             valid_parts.append(seg.text.strip())
 
         text = " ".join(valid_parts).strip()
         if not text:
             return ""
-
         for pat in WAKE_WORD_PATTERNS:
             text = re.sub(pat, "Jarvis", text, flags=re.I)
 
         clean_check = re.sub(r"[^\w\s]", "", text.lower()).strip()
         if clean_check in WHISPER_HALLUCINATION_BLACKLIST:
             return ""
-
         words = clean_check.split()
         if len(words) >= 6 and len(set(words)) <= 3:
             return ""
-
         return text
 
     def _stream_standalone_qwen(self, user_text: str, turn_emotion: str):
-        gen_id = self.mouth.start_new_turn(play_loading_phrase=True, emotion=turn_emotion)
-        hist_block = "\n".join(self.conversation_history) if self.conversation_history else "None"
+        gen_id = self.mouth.start_new_turn(play_loading_phrase=False, emotion=turn_emotion)
 
         if turn_emotion == "empathetic":
             persona_instruction = (
@@ -888,36 +890,45 @@ class JarvisVoicePlugin:
                 "Speak naturally with contractions (I'm, you're, we'll), keep it to 1 to 3 crisp sentences, and address the user as 'sir'."
             )
 
-        prompt = (
-            f"{persona_instruction}\n"
-            "Do NOT include any bracketed tags, stage directions, or emotion labels—output ONLY the spoken words.\n\n"
-            f"Recent Conversation:\n{hist_block}\n"
-            f"User: \"{user_text}\"\nJarvis:"
-        )
+        messages = [{"role": "system", "content": f"{persona_instruction}\nOutput ONLY spoken words—no markdown, tags, or stage directions."}]
+        for item in self.conversation_history:
+            if item.startswith("User: "):
+                messages.append({"role": "user", "content": item[6:]})
+            elif item.startswith("Jarvis: "):
+                messages.append({"role": "assistant", "content": item[8:]})
+        messages.append({"role": "user", "content": user_text})
 
         def _stream_worker():
             buffer = ""
             full_reply = []
+            payload = {
+                "model": self.model_name,
+                "messages": messages,
+                "think": False,
+                "stream": True,
+                "keep_alive": -1,
+                "options": {"temperature": 0.7, "top_p": 0.95, "num_predict": 160, "num_ctx": NUM_CTX},
+            }
             try:
-                with requests.post(
-                    OLLAMA_URL,
-                    json={
-                        "model": "qwen2.5:7b",
-                        "prompt": prompt,
-                        "stream": True,
-                        "keep_alive": -1,
-                        "options": {"temperature": 0.45, "num_predict": 115, "num_ctx": 1536},
-                    },
-                    stream=True,
-                    timeout=25,
-                ) as res:
+                res = requests.post(OLLAMA_URL, json=payload, stream=True, timeout=25)
+                if res.status_code == 400 and "think" in res.text.lower():
+                    res.close()
+                    payload["think"] = "none"
+                    res = requests.post(OLLAMA_URL, json=payload, stream=True, timeout=25)
+                    if res.status_code == 400:
+                        res.close()
+                        payload.pop("think", None)
+                        res = requests.post(OLLAMA_URL, json=payload, stream=True, timeout=25)
+                try:
                     for line in res.iter_lines():
                         if gen_id != self.mouth.generation_id:
                             return
                         if not line:
                             continue
                         data = json.loads(line.decode("utf-8"))
-                        token = data.get("response", "")
+                        token = (data.get("message") or {}).get("content", "")
+                        if not token:
+                            continue
                         buffer += token
 
                         parts = re.split(r"(?<=[.!?])\s+", buffer)
@@ -928,6 +939,8 @@ class JarvisVoicePlugin:
                                     self.mouth.enqueue_sentence(clean_s, gen_id, emotion=turn_emotion)
                                     full_reply.append(clean_s)
                             buffer = parts[-1]
+                finally:
+                    res.close()
 
                 if buffer.strip() and gen_id == self.mouth.generation_id:
                     clean_s = humanize_text_for_speech(buffer.strip())
@@ -936,7 +949,6 @@ class JarvisVoicePlugin:
                         full_reply.append(clean_s)
 
                 self.mouth.is_waiting_for_brain = False
-
                 if full_reply:
                     self.conversation_history.append(f"User: {user_text}")
                     self.conversation_history.append(f"Jarvis: {' '.join(full_reply)}")
@@ -993,7 +1005,7 @@ class JarvisVoicePlugin:
         self.calibrate_speaker_echo()
 
         print("\n" + "=" * 76)
-        print("🎙️ JARVIS PLUG-AND-PLAY VOICE MODULE ONLINE (V6.2 ZERO-LAG SYNC)")
+        print("🎙️ JARVIS PLUG-AND-PLAY VOICE MODULE ONLINE (V6.4 UNIFIED)")
         print("- Hands-Free Voice: Say 'Hey Jarvis...' in any mood or volume.")
         print("- Mid-Flight Abort: Say 'Wait!' or 'Open X instead' to cancel & pivot.")
         print("- Hotkeys: 'CTRL + ALT + J' (Type) | 'CTRL + ALT + V' (Detach Voice).")
@@ -1031,9 +1043,6 @@ class JarvisVoicePlugin:
                 rms = float(np.sqrt(np.mean(block ** 2)))
                 pre_roll.append(block)
 
-                # =========================================================
-                # MODE A: JARVIS IS SPEAKING OR EXECUTING (BIOMETRIC BARGE-IN)
-                # =========================================================
                 if self.mouth.is_speaking or self.is_executing_command:
                     if self.mouth.is_speaking:
                         was_jarvis_speaking = True
@@ -1042,37 +1051,27 @@ class JarvisVoicePlugin:
                         continue
 
                     barge_trigger = max(0.011, self.mouth.echo_rms_baseline * 1.32, self.ambient_rms * 2.5)
-
                     if rms > barge_trigger:
                         barge_active_blocks += 1
                         barge_hangover = 5
+                    elif barge_hangover > 0:
+                        barge_hangover -= 1
                     else:
-                        if barge_hangover > 0:
-                            barge_hangover -= 1
-                        else:
-                            barge_active_blocks = 0
+                        barge_active_blocks = 0
 
                     if barge_active_blocks >= 3:
-                        recent_user_frames = list(pre_roll)[-5:]
-                        test_clip = np.concatenate(recent_user_frames)
-                        should_stop, u_sim, e_sim = self.bio_guard.check_barge_in_fast(test_clip)
-
+                        test_clip = np.concatenate(list(pre_roll)[-5:])
+                        should_stop, u_sim, _ = self.bio_guard.check_barge_in_fast(test_clip)
                         if should_stop:
-                            # 1. Immediately abort any in-flight skill/brain turn in laptop_client.py!
                             if self.cancel_turn_callback:
                                 self.cancel_turn_callback()
-                            # 2. Stop audio playback immediately
                             self.mouth.stop_immediately()
                             self.is_executing_command = False
                             was_jarvis_speaking = False
                             in_barge_in_capture = True
                             barge_in_sim_score = u_sim
 
-                            print(
-                                f"\n⚡ [BARGE-IN INTERRUPT] Aborted active turn & listening! "
-                                f"(NeuralSim={u_sim:.2f})"
-                            )
-
+                            print(f"\n⚡ [BARGE-IN INTERRUPT] Aborted active turn & listening! (NeuralSim={u_sim:.2f})")
                             speech_buffer = list(pre_roll)[-4:]
                             speaking_blocks = len(speech_buffer)
                             silence_blocks = 0
@@ -1081,14 +1080,9 @@ class JarvisVoicePlugin:
                             self.live_session_active = True
                             self.last_interaction_time = time.time()
                             continue
-                        else:
-                            barge_active_blocks = 0
-
+                        barge_active_blocks = 0
                     continue
 
-                # =========================================================
-                # POST-SPEECH REVERB GUARD (SKIPPED DURING BARGE-IN CAPTURE)
-                # =========================================================
                 if not in_barge_in_capture:
                     if was_jarvis_speaking:
                         was_jarvis_speaking = False
@@ -1101,13 +1095,9 @@ class JarvisVoicePlugin:
                         self._flush_audio_queue()
                         self.last_interaction_time = time.time()
                         continue
-
                     if (time.time() - self.mouth.last_speech_end_time) < 0.15:
                         continue
 
-                # =========================================================
-                # MODE B: LISTENING + INSTANT HUD FEEDBACK
-                # =========================================================
                 if (
                     self.live_session_active
                     and not in_barge_in_capture
@@ -1129,66 +1119,52 @@ class JarvisVoicePlugin:
                     speaking_blocks += 1
                     silence_blocks = 0
 
-                    # Emit an instant HUD indicator at 150ms so you see "HEARING YOU..." while speaking!
                     if speaking_blocks == 3 and (self.live_session_active or in_barge_in_capture) and not announced_listening_on_hud:
                         announced_listening_on_hud = True
                         sys.stdout.write("\r[Jarvis] 🎙️ Hearing your voice — speak naturally...\r")
                         sys.stdout.flush()
+                elif speaking_blocks > 0:
+                    speech_buffer.append(block)
+                    silence_blocks += 1
+                    if silence_blocks >= 7:
+                        if 4 <= speaking_blocks <= 180:
+                            full_audio = np.concatenate(speech_buffer)
+                            t0 = time.perf_counter()
+                            if in_barge_in_capture:
+                                is_authorized, sim_score = True, barge_in_sim_score
+                            else:
+                                is_authorized, sim_score, _ = self.bio_guard.verify_speaker(
+                                    full_audio,
+                                    has_wake_word=False,
+                                    in_live_session=self.live_session_active,
+                                    is_post_barge_in=False,
+                                )
+
+                            if is_authorized:
+                                sys.stdout.write("\r[Jarvis] ⚡ Decoding your command...\r")
+                                sys.stdout.flush()
+                                transcript = self._transcribe_clip(full_audio, is_barge_in=in_barge_in_capture)
+                                stt_ms = (time.perf_counter() - t0) * 1000.0
+                                if not in_barge_in_capture:
+                                    self._flush_audio_queue()
+                                if transcript and len(transcript) >= 2:
+                                    self._handle_verified_speech(transcript, stt_ms, sim_score, was_barge_in=in_barge_in_capture)
+                                elif in_barge_in_capture:
+                                    print("🛑 [Barge-In Paused] Jarvis silenced — Standing by for your command, sir.")
+                                    self.live_session_active = True
+                                    self.last_interaction_time = time.time()
+
+                        speech_buffer.clear()
+                        speaking_blocks = 0
+                        silence_blocks = 0
+                        in_barge_in_capture = False
+                        announced_listening_on_hud = False
                 else:
-                    if speaking_blocks > 0:
-                        speech_buffer.append(block)
-                        silence_blocks += 1
-
-                        # 350ms (7 blocks) of silence after speech ends -> fast, snappy response!
-                        if silence_blocks >= 7:
-                            if 4 <= speaking_blocks <= 180:
-                                full_audio = np.concatenate(speech_buffer)
-                                t0 = time.perf_counter()
-
-                                if in_barge_in_capture:
-                                    is_authorized = True
-                                    sim_score = barge_in_sim_score
-                                else:
-                                    is_authorized, sim_score, _ = self.bio_guard.verify_speaker(
-                                        full_audio,
-                                        has_wake_word=False,
-                                        in_live_session=self.live_session_active,
-                                        is_post_barge_in=False,
-                                    )
-
-                                if is_authorized:
-                                    sys.stdout.write("\r[Jarvis] ⚡ Decoding your command...\r")
-                                    sys.stdout.flush()
-                                    transcript = self._transcribe_clip(full_audio, is_barge_in=in_barge_in_capture)
-                                    stt_ms = (time.perf_counter() - t0) * 1000.0
-                                    if not in_barge_in_capture:
-                                        self._flush_audio_queue()
-
-                                    if transcript and len(transcript) >= 2:
-                                        self._handle_verified_speech(
-                                            transcript,
-                                            stt_ms,
-                                            sim_score,
-                                            was_barge_in=in_barge_in_capture,
-                                        )
-                                    elif in_barge_in_capture:
-                                        print("🛑 [Barge-In Paused] Jarvis silenced — Standing by for your command, sir.")
-                                        self.live_session_active = True
-                                        self.last_interaction_time = time.time()
-
-                            speech_buffer.clear()
-                            speaking_blocks = 0
-                            silence_blocks = 0
-                            in_barge_in_capture = False
-                            announced_listening_on_hud = False
-                    else:
-                        self.ambient_rms = min(0.015, 0.98 * self.ambient_rms + 0.02 * rms)
+                    self.ambient_rms = min(0.015, 0.98 * self.ambient_rms + 0.02 * rms)
 
     def _handle_verified_speech(self, text: str, stt_ms: float, sim_score: float, was_barge_in: bool = False):
-        tl = text.lower().strip()
-        tl_clean = re.sub(r"[^\w\s]", "", tl).strip()
+        tl_clean = re.sub(r"[^\w\s]", "", text.lower()).strip()
         words = set(tl_clean.split())
-
         has_wake_word = "jarvis" in words or any(p in tl_clean for p in ["hey guys", "hey javis", "hey service"])
 
         if not self.live_session_active and not has_wake_word and not was_barge_in:
@@ -1209,19 +1185,16 @@ class JarvisVoicePlugin:
         self.live_session_active = True
         self.last_interaction_time = time.time()
 
-        # Strip wake prefix or leading interrupt words ("Wait, please open Brave", "Stop, Jarvis...")
         cleaned_query = re.sub(
             r"^(?:(?:stop|wait|wait\s+a\s+second|hold\s+on|listen|no)[\s,.:;!?]*)*(?:(?:hey\s+|okay\s+|ok\s+|yo\s+)?(?:jarvis|guys|javis)[\s,.:;!?]*)?",
             "",
             text,
             flags=re.I,
-        ).strip()
-        cleaned_query = cleaned_query.rstrip(".?!,;:")
+        ).strip().rstrip(".?!,;:")
 
-        q_raw_clean = re.sub(r"[^\w\s]", "", tl).strip()
-        if not cleaned_query or q_raw_clean in [
+        if not cleaned_query or tl_clean in [
             "stop", "jarvis stop", "hey jarvis stop", "wait", "wait a second",
-            "hold on", "quiet", "cancel", "enough", "shut up", "let it go", "nevermind"
+            "hold on", "quiet", "cancel", "enough", "shut up", "let it go", "nevermind",
         ]:
             if self.cancel_turn_callback:
                 self.cancel_turn_callback()
@@ -1233,33 +1206,20 @@ class JarvisVoicePlugin:
 
         if any(p in q_clean for p in ["talk slower", "speak slower", "slow down", "speak slowly", "talk slowly", "too fast"]):
             self.mouth.user_rate_offset = max(-40, self.mouth.user_rate_offset - 22)
-            self.mouth.speak_non_blocking(
-                "Of course, sir. I've slowed my speaking cadence down for you.",
-                emotion=self.mouth.current_emotion,
-            )
+            self.mouth.speak_non_blocking("Of course, sir. I've slowed my speaking cadence down for you.", emotion=self.mouth.current_emotion)
             return
-
         if any(p in q_clean for p in ["talk faster", "speak faster", "speed up", "faster", "too slow"]):
             self.mouth.user_rate_offset = min(45, self.mouth.user_rate_offset + 22)
-            self.mouth.speak_non_blocking(
-                "Right away, sir. Increasing vocal cadence now.",
-                emotion=self.mouth.current_emotion,
-            )
+            self.mouth.speak_non_blocking("Right away, sir. Increasing vocal cadence now.", emotion=self.mouth.current_emotion)
             return
-
         if any(p in q_clean for p in ["normal speed", "regular speed", "default speed", "reset speed"]):
             self.mouth.user_rate_offset = 0
             self.mouth.speak_non_blocking("Vocal speed reset to standard operating cadence, sir.")
             return
-
         if q_clean in ["whisper", "whisper mode", "start whispering", "whisper to me", "keep your voice down"]:
             self.mouth.current_emotion = "whisper"
-            self.mouth.speak_non_blocking(
-                "Whisper mode active, sir. I'll keep my voice hushed until you tell me otherwise.",
-                emotion="whisper",
-            )
+            self.mouth.speak_non_blocking("Whisper mode active, sir. I'll keep my voice hushed until you tell me otherwise.", emotion="whisper")
             return
-
         if q_clean in ["normal voice", "stop whispering", "speak normally", "regular voice"]:
             self.mouth.current_emotion = "normal"
             self.mouth.speak_non_blocking("Restoring standard vocal projection, sir.", emotion="normal")
@@ -1274,11 +1234,7 @@ class JarvisVoicePlugin:
             self.last_interaction_time = time.time()
             return
 
-        # SMART LOADING VOICE GATE:
-        # If this is an instant 0.0s reflex command ('open notepad', 'open brave', 'close tab'),
-        # DO NOT play a 2-second loading phrase first! Speak the result immediately in sync with the action!
-        use_loading_voice = not is_zero_latency_reflex_query(cleaned_query)
-        gen_id = self.mouth.start_new_turn(play_loading_phrase=use_loading_voice, emotion=turn_emotion)
+        gen_id = self.mouth.start_new_turn(play_loading_phrase=False, emotion=turn_emotion)
         self.is_executing_command = True
 
         def _dispatch_to_jarvis():
@@ -1293,10 +1249,18 @@ class JarvisVoicePlugin:
 
 
 if __name__ == "__main__":
-    print("=== RUNNING VOICE_MODULE.PY IN STANDALONE SANDBOX MODE ===")
-    plugin = JarvisVoicePlugin(external_command_handler=None)
-    try:
-        plugin.run_forever()
-    except KeyboardInterrupt:
-        plugin.mouth.stop_immediately()
-        print("\n[Standalone Voice Module Exited]")
+    if "--check" in sys.argv:
+        assert NUM_CTX == 3584
+        assert humanize_text_for_speech("SUCCESS: Opened YouTube.") == "Opened YouTube."
+        assert humanize_text_for_speech("ERROR: File not found.") == "File not found."
+        assert detect_user_emotion_and_style("whisper to me", "normal") == "whisper"
+        assert detect_user_emotion_and_style("I am stressed", "normal") == "empathetic"
+        print("✅ Unified voice_module.py self-check passed!")
+    else:
+        print("=== RUNNING VOICE_MODULE.PY IN STANDALONE SANDBOX MODE ===")
+        plugin = JarvisVoicePlugin(external_command_handler=None)
+        try:
+            plugin.run_forever()
+        except KeyboardInterrupt:
+            plugin.mouth.stop_immediately()
+            print("\n[Standalone Voice Module Exited]")

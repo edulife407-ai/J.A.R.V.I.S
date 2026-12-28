@@ -1,18 +1,49 @@
 # skills.py
+"""
+JARVIS UNIFIED HANDS ENGINE (MERGED skills.py + skill_test.py + silent web_search).
+  - Dynamic installed apps + CDP (9222) & 4-stage fuzzy browser tab control
+  - In-tab YouTube/Google search, pre-filled Gmail compose (Lane 4 handoff), silent web_search
+  - Hardware control: pycaw audio, brightness/theme, WinRT Bluetooth/Wi-Fi, Win32 layouts
+  - E-commerce 3-layer Add-to-Cart hunter, smooth trackpad scrolling, screen reader & workspace
+  - SQLite JEE/project tracker + reversible undo trail (jarvis_core.db) + file_ops_test bridge
+"""
 import os
 import re
 import math
 import json
 import time
+import base64
+import shutil
 import ctypes
+import difflib
 import sqlite3
+import winreg
 import urllib.parse
 import subprocess
 from datetime import datetime, timedelta
+import requests
 from pynput.keyboard import Controller as KeyboardController, Key
 from pynput.mouse import Controller as MouseController, Button
 
-# Lock process to 1:1 physical screen pixels
+try:
+    from system_state import find_installed_app
+except Exception:
+    find_installed_app = None
+
+from file_ops_test import (
+    open_folder,
+    search_filesystem,
+    search_file_content,
+    read_file,
+    write_file,
+    list_folder,
+    create_folder,
+    copy_item,
+    move_item,
+    trash_item,
+    check_disk_space,
+)
+
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:
@@ -30,24 +61,6 @@ except Exception:
 kb = KeyboardController()
 mouse = MouseController()
 
-MOUSEEVENTF_WHEEL = 0x0800
-KEYEVENTF_KEYUP = 0x0002
-VK_CONTROL = 0x11
-VK_SHIFT = 0x10
-VK_MENU = 0x12  # Alt
-VK_MEDIA_PLAY_PAUSE = 0xB3  # System-wide global pause/play
-
-try:
-    ctypes.windll.user32.mouse_event.argtypes = [
-        ctypes.c_ulong,
-        ctypes.c_ulong,
-        ctypes.c_ulong,
-        ctypes.c_long,
-        ctypes.c_ulong,
-    ]
-except Exception:
-    pass
-
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MEMORY_FILE = os.path.join(BASE_DIR, "memory.json")
 SCHEDULES_FILE = os.path.join(BASE_DIR, "schedules.json")
@@ -59,8 +72,44 @@ CONFIRM_FILE = os.path.join(BASE_DIR, "pending_confirmation.json")
 CDP_PORT = 9222
 CDP_BASE_URL = f"http://127.0.0.1:{CDP_PORT}"
 
+# Win32 Constants
+MOUSEEVENTF_WHEEL = 0x0800
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
+VK_TAB = 0x09
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+VK_ESCAPE = 0x1B
+VK_LEFT = 0x25
+VK_UP = 0x26
+VK_RIGHT = 0x27
+VK_DOWN = 0x28
+VK_SNAPSHOT = 0x2C
+VK_LWIN = 0x5B
+VK_F4 = 0x73
+VK_F5 = 0x74
+VK_VOLUME_MUTE = 0xAD
+VK_VOLUME_DOWN = 0xAE
+VK_VOLUME_UP = 0xAF
+VK_MEDIA_NEXT_TRACK = 0xB0
+VK_MEDIA_PREV_TRACK = 0xB1
+VK_MEDIA_PLAY_PAUSE = 0xB3
+EXTENDED_VKS = {VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, VK_SNAPSHOT, VK_LWIN}
+
+try:
+    ctypes.windll.user32.mouse_event.argtypes = [
+        ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_ulong,
+    ]
+except Exception:
+    pass
+
 BROWSER_EXE_MAP = {
     "brave": "brave",
+    "brave browser": "brave",
     "edge": "msedge",
     "msedge": "msedge",
     "microsoft edge": "msedge",
@@ -69,101 +118,888 @@ BROWSER_EXE_MAP = {
     "firefox": "firefox",
 }
 
-FAST_APP_LAUNCH_MAP = {
+APP_LAUNCH_MAP = {
     "brave": f"brave --remote-debugging-port={CDP_PORT} --force-renderer-accessibility",
-    "brave browser": f"brave --remote-debugging-port={CDP_PORT} --force-renderer-accessibility",
-    "edge": f"msedge --remote-debugging-port={CDP_PORT} --force-renderer-accessibility",
-    "microsoft edge": f"msedge --remote-debugging-port={CDP_PORT} --force-renderer-accessibility",
     "chrome": f"chrome --remote-debugging-port={CDP_PORT} --force-renderer-accessibility",
-    "google chrome": f"chrome --remote-debugging-port={CDP_PORT} --force-renderer-accessibility",
+    "edge": f"msedge --remote-debugging-port={CDP_PORT} --force-renderer-accessibility",
+    "msedge": f"msedge --remote-debugging-port={CDP_PORT} --force-renderer-accessibility",
     "firefox": "firefox",
+    "terminal": "wt" if shutil.which("wt") else "powershell",
+    "windows terminal": "wt" if shutil.which("wt") else "powershell",
     "notepad": "notepad",
     "calculator": "calc",
-    "calc": "calc",
     "paint": "mspaint",
     "cmd": "cmd",
-    "command prompt": "cmd",
     "powershell": "powershell",
     "explorer": "explorer",
-    "file explorer": "explorer",
+    "downloads": "explorer shell:Downloads",
+    "documents": "explorer shell:Personal",
+    "desktop": "explorer shell:Desktop",
+    "pictures": "explorer shell:My Pictures",
     "task manager": "taskmgr",
     "settings": "ms-settings:",
-    "code": "code",
     "vscode": "code",
-    "visual studio code": "code",
+    "spotify": "spotify",
+    "discord": "discord",
+    "whatsapp": "whatsapp:",
+    "vlc": "vlc",
+    "word": "winword",
+    "excel": "excel",
+    "powerpoint": "powerpnt",
 }
 
-FAST_APP_CLOSE_MAP = {
-    "notepad": ["notepad.exe"],
+# Never include powershell.exe/cmd.exe under "terminal" fallback so closing it can't kill JARVIS's host shell
+APP_CLOSE_MAP = {
     "brave": ["brave.exe"],
-    "edge": ["msedge.exe"],
     "chrome": ["chrome.exe"],
+    "edge": ["msedge.exe"],
     "firefox": ["firefox.exe"],
+    "terminal": ["WindowsTerminal.exe"],
+    "windows terminal": ["WindowsTerminal.exe"],
+    "notepad": ["notepad.exe"],
     "calculator": ["CalculatorApp.exe", "calc.exe"],
-    "calc": ["CalculatorApp.exe", "calc.exe"],
     "paint": ["mspaint.exe"],
-    "code": ["Code.exe"],
     "vscode": ["Code.exe"],
-    "cmd": ["cmd.exe"],
+    "spotify": ["Spotify.exe"],
+    "discord": ["Discord.exe"],
+    "whatsapp": ["WhatsApp.exe"],
+    "vlc": ["vlc.exe"],
+    "word": ["WINWORD.EXE"],
+    "excel": ["EXCEL.EXE"],
+    "powerpoint": ["POWERPNT.EXE"],
 }
 
-COLOR_RGB_ANCHORS = {
-    "red": (200, 45, 45),
-    "blue": (40, 90, 200),
-    "navy": (25, 45, 110),
-    "green": (45, 160, 65),
-    "yellow": (220, 195, 45),
-    "black": (30, 30, 30),
-    "white": (235, 235, 235),
-    "grey": (128, 128, 128),
-    "pink": (220, 110, 160),
-    "orange": (230, 120, 40),
-    "purple": (130, 50, 160),
-    "brown": (120, 75, 45),
-    "maroon": (115, 25, 35),
+APP_WINDOW_KEYWORDS = {
+    "brave": ["brave"],
+    "chrome": ["google chrome", "chrome"],
+    "edge": ["microsoft edge", "edge"],
+    "firefox": ["mozilla firefox", "firefox"],
+    "terminal": ["windows terminal", "powershell", "command prompt"],
+    "windows terminal": ["windows terminal", "powershell"],
+    "notepad": ["notepad"],
+    "calculator": ["calculator"],
+    "paint": ["paint"],
+    "cmd": ["command prompt"],
+    "powershell": ["powershell", "windows terminal"],
+    "explorer": ["file explorer"],
+    "task manager": ["task manager"],
+    "settings": ["settings"],
+    "vscode": ["visual studio code"],
+    "spotify": ["spotify"],
+    "discord": ["discord"],
+    "whatsapp": ["whatsapp"],
+    "vlc": ["vlc media player"],
+    "word": ["word"],
+    "excel": ["excel"],
+    "powerpoint": ["powerpoint"],
 }
+
+TAB_ALIAS_EXPANSIONS = {
+    "pw": ["pw", "physics wallah", "physicswallah", "pw.live", "lakshya", "arjuna", "yakeen", "batch"],
+    "physics wallah": ["pw", "physics wallah", "physicswallah", "pw.live", "lakshya", "arjuna", "yakeen"],
+    "yt": ["youtube", "youtu.be", "youtube.com"],
+    "youtube": ["youtube", "youtu.be", "youtube.com"],
+    "gpt": ["chatgpt", "openai", "new chat"],
+    "chatgpt": ["chatgpt", "openai", "new chat"],
+    "gemini": ["gemini", "google ai", "gemini.google"],
+    "claude": ["claude", "anthropic"],
+    "insta": ["instagram"],
+    "instagram": ["instagram"],
+    "wa": ["whatsapp"],
+    "whatsapp": ["whatsapp"],
+    "gmail": ["gmail", "inbox", "mail.google"],
+    "mail": ["gmail", "inbox", "mail.google", "outlook"],
+    "gh": ["github"],
+    "github": ["github"],
+    "gfg": ["geeksforgeeks", "gfg"],
+    "leetcode": ["leetcode"],
+    "amz": ["amazon", "amazon.in"],
+    "amazon": ["amazon", "amazon.in"],
+    "fk": ["flipkart"],
+    "flipkart": ["flipkart"],
+    "spotify": ["spotify"],
+    "docs": ["google docs", "docs.google"],
+    "drive": ["google drive", "drive.google"],
+}
+
+SYSTEM_URI_MAP = {
+    "settings": ("uri", "ms-settings:"),
+    "wifi": ("uri", "ms-settings:network-wifi"),
+    "network": ("uri", "ms-settings:network-status"),
+    "bluetooth": ("uri", "ms-settings:bluetooth"),
+    "display": ("uri", "ms-settings:display"),
+    "sound": ("uri", "ms-settings:sound"),
+    "battery": ("uri", "ms-settings:powersleep"),
+    "power": ("uri", "ms-settings:powersleep"),
+    "storage": ("uri", "ms-settings:storagesense"),
+    "update": ("uri", "ms-settings:windowsupdate"),
+    "apps": ("uri", "ms-settings:appsfeatures"),
+    "startup": ("uri", "ms-settings:startupapps"),
+    "microphone": ("uri", "ms-settings:privacy-microphone"),
+    "privacy": ("uri", "ms-settings:privacy"),
+    "personalization": ("uri", "ms-settings:personalization"),
+    "notifications": ("uri", "ms-settings:notifications"),
+    "about": ("uri", "ms-settings:about"),
+    "explorer": ("cmd", "explorer"),
+    "downloads": ("cmd", "explorer shell:Downloads"),
+    "documents": ("cmd", "explorer shell:Personal"),
+    "desktop": ("cmd", "explorer shell:Desktop"),
+    "pictures": ("cmd", "explorer shell:My Pictures"),
+    "videos": ("cmd", "explorer shell:My Video"),
+    "music": ("cmd", "explorer shell:My Music"),
+    "recycle_bin": ("cmd", "explorer shell:RecycleBinFolder"),
+    "apps_folder": ("cmd", "explorer shell:AppsFolder"),
+    "task_manager": ("cmd", "taskmgr"),
+    "device_manager": ("cmd", "devmgmt.msc"),
+    "disk_management": ("cmd", "diskmgmt.msc"),
+    "services": ("cmd", "services.msc"),
+    "control_panel": ("cmd", "control"),
+    "snip": ("uri", "ms-screenclip:"),
+}
+
+DANGEROUS_CMD_PATTERN = re.compile(
+    r"\b(?:rm|del|erase|rmdir|rd|remove-item|format|diskpart|shutdown|restart-computer|reg\s+delete|taskkill)\b",
+    flags=re.I,
+)
+
+WINDOW_LAYOUT_ACTIONS = {
+    "minimize", "maximize", "restore", "snap_left", "snap_right",
+    "show_desktop", "close_window", "switch_window", "task_view",
+    "next_desktop", "prev_desktop", "new_desktop", "close_desktop",
+}
+
+# =====================================================================
+# FOCUSED ATOMIC TOOLBOXES (KEEPS SPARK 4B WITHIN NUM_CTX = 3584)
+# =====================================================================
+OS_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "app_control",
+            "description": "Open, focus, or close ANY installed Windows app (e.g., Spotify, Android Studio, Terminal, Brave, VS Code) or open/switch to a website URL.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["open", "close", "open_site"]},
+                    "app_name": {"type": "string", "description": "App name like 'Spotify', 'Android Studio', 'terminal', 'brave'."},
+                    "url": {"type": "string", "description": "Website URL when action is 'open_site'."},
+                    "browser": {"type": "string", "description": "Optional browser: 'brave', 'chrome', 'edge'."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_terminal_command",
+            "description": "Open a visible Windows Terminal window and run a shell command inside it (e.g., 'ollama ps', 'git status').",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_tab_control",
+            "description": "Switch, open, refresh, go back/forward, or close tabs inside an open browser.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "switch_tab", "new_tab", "next_tab", "prev_tab",
+                            "close_tab", "close_prev_tab", "close_next_tab",
+                            "close_other_tabs", "close_named_tab",
+                            "go_back", "go_forward", "refresh",
+                        ],
+                    },
+                    "target": {"type": "string", "description": "Tab keyword to switch to, close, or keep."},
+                    "browser": {"type": "string"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "window_layout",
+            "description": "Arrange windows or virtual desktops (minimize, maximize, restore, snap left/right, show desktop, close/switch window).",
+            "parameters": {
+                "type": "object",
+                "properties": {"action": {"type": "string", "enum": sorted(WINDOW_LAYOUT_ACTIONS)}},
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "audio_control",
+            "description": "Set exact speaker volume (0-100), nudge volume up/down, mute/unmute, or control media playback.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["set_volume", "volume_up", "volume_down", "mute", "unmute", "play_pause", "next_track", "prev_track"]},
+                    "value": {"type": "integer"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "display_control",
+            "description": "Change screen brightness percentage (0-100) or switch Windows between Dark Mode and Light Mode.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["set_brightness", "brightness_up", "brightness_down", "dark_mode", "light_mode"]},
+                    "value": {"type": "integer"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "radio_control",
+            "description": "Silently turn the laptop's Bluetooth or Wi-Fi radio directly on or off.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "radio": {"type": "string", "enum": ["bluetooth", "wifi"]},
+                    "state": {"type": "string", "enum": ["on", "off"]},
+                },
+                "required": ["radio", "state"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "system_settings",
+            "description": "Open a Windows Settings page, user folder (downloads/documents), or admin console.",
+            "parameters": {
+                "type": "object",
+                "properties": {"target": {"type": "string", "enum": list(SYSTEM_URI_MAP.keys())}},
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "power_and_utility",
+            "description": "Lock PC, turn screen off, sleep/restart/shutdown, screenshots, clipboard/quick settings, or copy/paste/save shortcuts.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "lock", "screen_off", "sleep", "restart", "shutdown",
+                            "screenshot", "save_screenshot", "clipboard_history", "quick_settings",
+                            "copy", "paste", "cut", "select_all", "save", "find", "undo_typing", "redo_typing",
+                        ],
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "undo_action",
+            "description": "Reverse the most recent reversible browser tab close, navigation, or app close.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+WEB_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the live internet silently in the background for real-time facts (AQI, weather, news, scores, prices) without opening a browser tab.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "youtube_search",
+            "description": "Search YouTube inside an already-open YouTube tab if one exists, otherwise open YouTube search.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "browser": {"type": "string"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "google_search",
+            "description": "Open a visible Google search page (reusing an open Google tab if present) ONLY when the user explicitly asks to browse Google.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "browser": {"type": "string"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gmail_compose",
+            "description": "Open a pre-filled Gmail compose draft (to, subject, body) and optionally click Send via Lane 4.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "to": {"type": "string", "description": "Recipient email address"},
+                    "subject": {"type": "string"},
+                    "body": {"type": "string"},
+                    "auto_send": {"type": "boolean", "description": "True to click Send after verifying recipient, False to leave as draft"},
+                },
+                "required": ["to"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "scroll_page",
+            "description": "Smoothly scroll the active window (up, down, top, bottom).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "direction": {"type": "string", "enum": ["down", "up", "top", "bottom"]},
+                    "amount": {"type": "integer"},
+                },
+                "required": ["direction"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_to_cart",
+            "description": "Click Add to Cart (or Buy Now) on an Amazon/Flipkart product page.",
+            "parameters": {
+                "type": "object",
+                "properties": {"buy_now": {"type": "boolean"}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_screen_text",
+            "description": "Extract visible text from the active webpage/window to summarize or pin to the research workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {"pin_only": {"type": "boolean"}},
+            },
+        },
+    },
+]
+
+TRACKER_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_tracker",
+            "description": "Add, complete, or list JEE exams, syllabus chapters, or coding/hardware project tasks in SQLite.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "enum": ["exam", "syllabus", "project"]},
+                    "action": {"type": "string", "enum": ["add", "complete", "list"]},
+                    "subject": {"type": "string"},
+                    "title": {"type": "string"},
+                    "date": {"type": "string"},
+                },
+                "required": ["category", "action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "daily_briefing",
+            "description": "Compile the daily briefing of upcoming exams, syllabus progress, project tasks, and timers.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "system_status",
+            "description": "Report live battery, CPU, RAM, disk, and browser CDP bridge status.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+FILE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_filesystem",
+            "description": "Search C:, D:, and user folders for files or folders by keyword. ALWAYS call before copy/move/list/trash.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "item_type": {"type": "string", "enum": ["file", "folder", "any"]},
+                    "folder_hint": {"type": "string"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_file_content",
+            "description": "Search INSIDE readable files (.txt, .md, .py, .json, .csv, .pdf) when the user describes content rather than filename.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}, "folder_hint": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a text, code, or PDF file in safe chunks.",
+            "parameters": {
+                "type": "object",
+                "properties": {"file_path": {"type": "string"}, "start_char": {"type": "integer"}},
+                "required": ["file_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Create or append to a text/note/code file. Keep overwrite=false unless user explicitly confirmed.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["create", "append"]},
+                    "overwrite": {"type": "boolean"},
+                },
+                "required": ["file_path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_folder",
+            "description": "List files and subfolders inside an exact folder path.",
+            "parameters": {"type": "object", "properties": {"folder_path": {"type": "string"}}, "required": ["folder_path"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_folder",
+            "description": "Open an existing folder path in Windows File Explorer.",
+            "parameters": {"type": "object", "properties": {"folder_path": {"type": "string"}}, "required": ["folder_path"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_folder",
+            "description": "Create a new folder at an exact Windows path.",
+            "parameters": {"type": "object", "properties": {"folder_path": {"type": "string"}}, "required": ["folder_path"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "copy_item",
+            "description": "Copy an exact file/folder into an exact destination folder. Keep overwrite=false unless confirmed.",
+            "parameters": {
+                "type": "object",
+                "properties": {"source_path": {"type": "string"}, "dest_folder": {"type": "string"}, "overwrite": {"type": "boolean"}},
+                "required": ["source_path", "dest_folder"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "move_item",
+            "description": "Move an exact file/folder into an exact destination folder. Keep overwrite=false unless confirmed.",
+            "parameters": {
+                "type": "object",
+                "properties": {"source_path": {"type": "string"}, "dest_folder": {"type": "string"}, "overwrite": {"type": "boolean"}},
+                "required": ["source_path", "dest_folder"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "trash_item",
+            "description": "Move a file/folder to the Windows Recycle Bin. Keep confirmed=false until user explicitly approves.",
+            "parameters": {
+                "type": "object",
+                "properties": {"target_path": {"type": "string"}, "confirmed": {"type": "boolean"}},
+                "required": ["target_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_disk_space",
+            "description": "Check live free and total disk space across connected drives.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+# Backward-compatible exports for existing callers
+SANDBOX_SPARK_TOOLS = OS_TOOLS
+SANDBOX_FILE_TOOLS = FILE_TOOLS
+
+
+# =====================================================================
+# 1. WIN32 INPUT, CLIPBOARD, FOCUS & CONFIRMATION GATE
+# =====================================================================
+def get_screen_metrics() -> tuple[int, int]:
+    try:
+        sw = int(ctypes.windll.user32.GetSystemMetrics(0))
+        sh = int(ctypes.windll.user32.GetSystemMetrics(1))
+        return max(200, sw), max(200, sh)
+    except Exception:
+        return 1920, 1080
+
+
+def detect_browser_from_title(window_title: str) -> str:
+    wl = (window_title or "").lower()
+    if "brave" in wl:
+        return "brave"
+    if "edge" in wl:
+        return "msedge"
+    if "chrome" in wl:
+        return "chrome"
+    if "firefox" in wl or "mozilla" in wl:
+        return "firefox"
+    return ""
+
+
+def compute_spatial_zone(bounds: list[int], screen_w: int = 1920, screen_h: int = 1080) -> tuple[str, int, int]:
+    if not bounds or len(bounds) < 4:
+        return "CENTER-MID", screen_w // 2, screen_h // 2
+    x1, y1, x2, y2 = bounds[:4]
+    cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
+    h_tag = "LEFT" if cx < screen_w * 0.36 else ("RIGHT" if cx > screen_w * 0.64 else "CENTER")
+    v_tag = "TOP" if cy < screen_h * 0.28 else ("BOTTOM" if cy > screen_h * 0.72 else "MID")
+    return f"{h_tag}-{v_tag}", cx, cy
+
+
+def _tap_vk(vk: int, extended: bool | None = None):
+    user32 = ctypes.windll.user32
+    is_ext = (vk in EXTENDED_VKS) if extended is None else extended
+    flag = KEYEVENTF_EXTENDEDKEY if is_ext else 0
+    user32.keybd_event(vk, 0, flag, 0)
+    time.sleep(0.025)
+    user32.keybd_event(vk, 0, flag | KEYEVENTF_KEYUP, 0)
+
+
+def _send_key_combo(
+    vk_main: int,
+    ctrl: bool = False,
+    shift: bool = False,
+    alt: bool = False,
+    win: bool = False,
+    extended: bool | None = None,
+):
+    user32 = ctypes.windll.user32
+    mods = []
+    if ctrl:
+        mods.append((VK_CONTROL, 0))
+    if alt:
+        mods.append((VK_MENU, 0))
+    if shift:
+        mods.append((VK_SHIFT, 0))
+    if win:
+        mods.append((VK_LWIN, KEYEVENTF_EXTENDEDKEY))
+
+    is_ext = (vk_main in EXTENDED_VKS) if extended is None else extended
+    main_flag = KEYEVENTF_EXTENDEDKEY if is_ext else 0
+    for m_vk, m_flag in mods:
+        user32.keybd_event(m_vk, 0, m_flag, 0)
+    time.sleep(0.025)
+    user32.keybd_event(vk_main, 0, main_flag, 0)
+    time.sleep(0.03)
+    user32.keybd_event(vk_main, 0, main_flag | KEYEVENTF_KEYUP, 0)
+    time.sleep(0.02)
+    for m_vk, m_flag in reversed(mods):
+        user32.keybd_event(m_vk, 0, m_flag | KEYEVENTF_KEYUP, 0)
 
 
 def _send_ctrl_shortcut(char_key: str, shift: bool = False):
-    """
-    Fires hardware-level Win32 virtual keycodes (VK_CONTROL + VK_KEY) so Google Chrome/Brave
-    NEVER ignores Ctrl+W, Ctrl+L, Ctrl+T, Ctrl+A, or Ctrl+V.
-    """
-    user32 = ctypes.windll.user32
-    vk_map = {
-        "w": 0x57,
-        "t": 0x54,
-        "l": 0x4C,
-        "a": 0x41,
-        "c": 0x43,
-        "v": 0x56,
-        "tab": 0x09,
-    }
-    vk = vk_map.get(char_key.lower(), ord(char_key.upper()[0]))
-    # Ensure Escape closes any accidentally highlighted Chrome menu bar first if closing a tab
+    vk = VK_TAB if char_key.lower() == "tab" else ord(char_key.upper()[0])
     if char_key.lower() == "w":
-        user32.keybd_event(0x1B, 0, 0, 0)  # VK_ESCAPE down
-        user32.keybd_event(0x1B, 0, KEYEVENTF_KEYUP, 0)
+        _tap_vk(VK_ESCAPE, extended=False)
+        time.sleep(0.02)
+    _send_key_combo(vk, ctrl=True, shift=shift, extended=False)
+
+
+def _smooth_move(target_x: int, target_y: int, duration: float = 0.12):
+    try:
+        sx, sy = mouse.position
+        if math.hypot(target_x - sx, target_y - sy) < 8:
+            mouse.position = (int(target_x), int(target_y))
+            return
+        steps = max(5, min(12, int(duration / 0.012)))
+        dt = duration / steps
+        for i in range(1, steps + 1):
+            t = i / steps
+            ease = 1.0 - ((1.0 - t) ** 3)
+            mouse.position = (int(sx + (target_x - sx) * ease), int(sy + (target_y - sy) * ease))
+            time.sleep(dt)
+    except Exception:
+        pass
+    mouse.position = (int(target_x), int(target_y))
+
+
+def _click_point(x: int, y: int, button=Button.left, settle: float = 0.16, smooth: bool = False):
+    if smooth:
+        _smooth_move(x, y, duration=0.12)
         time.sleep(0.03)
+    else:
+        mouse.position = (int(x), int(y))
+        time.sleep(0.03)
+    mouse.click(button, 1)
+    if settle > 0:
+        time.sleep(settle)
 
-    user32.keybd_event(VK_CONTROL, 0, 0, 0)
-    if shift:
-        user32.keybd_event(VK_SHIFT, 0, 0, 0)
+
+def _precision_trackpad_scroll(direction: str, amount: int, sw: int, sh: int):
+    _smooth_move(int(sw * 0.52), int(sh * 0.55), duration=0.07)
     time.sleep(0.02)
-    user32.keybd_event(vk, 0, 0, 0)
-    time.sleep(0.03)
-    user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
-    if shift:
-        user32.keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0)
-    user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+    sign = 1 if direction == "up" else -1
+    total_units = max(80, min(1200, int(amount * 90)))
+    frames = 22
+    acc = 0.0
+    for i in range(1, frames + 1):
+        acc += (total_units / 14.0) * math.sin(math.pi * (i / frames))
+        delta = int(round(acc))
+        if delta:
+            acc -= delta
+            try:
+                ctypes.windll.user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, sign * delta, 0)
+            except Exception:
+                pass
+        time.sleep(0.013)
 
-def _toggle_media_play_pause():
-    """Fires the global Windows media key to pause background audio (PW, Spotify, etc.) instantly."""
+
+def _get_clipboard_text() -> str:
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_bool
+    user32.GetClipboardData.argtypes = [ctypes.c_uint]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = ctypes.c_bool
+    text = ""
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            try:
+                handle = user32.GetClipboardData(CF_UNICODETEXT)
+                if handle:
+                    ptr = kernel32.GlobalLock(handle)
+                    if ptr:
+                        try:
+                            text = ctypes.wstring_at(ptr)
+                        finally:
+                            kernel32.GlobalUnlock(handle)
+            finally:
+                user32.CloseClipboard()
+            break
+        time.sleep(0.03)
+    return (text or "").strip()
+
+
+def _set_clipboard_text(text: str) -> bool:
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_bool
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = ctypes.c_bool
+
+    data = (text or "").encode("utf-16-le") + b"\x00\x00"
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            try:
+                user32.EmptyClipboard()
+                h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+                if h_mem:
+                    ptr = kernel32.GlobalLock(h_mem)
+                    if ptr:
+                        ctypes.memmove(ptr, data, len(data))
+                        kernel32.GlobalUnlock(h_mem)
+                        user32.SetClipboardData(CF_UNICODETEXT, h_mem)
+                        return True
+            finally:
+                user32.CloseClipboard()
+            break
+        time.sleep(0.03)
+    return False
+
+
+def _paste_text(text: str, press_enter: bool = True, clear_first: bool = True):
+    time.sleep(0.06)
+    if clear_first:
+        _send_ctrl_shortcut("a")
+        time.sleep(0.03)
+        kb.press(Key.backspace)
+        kb.release(Key.backspace)
+        time.sleep(0.03)
+    if _set_clipboard_text(text):
+        _send_ctrl_shortcut("v")
+    else:
+        kb.type(text)
+    if press_enter:
+        time.sleep(0.12)
+        kb.press(Key.enter)
+        kb.release(Key.enter)
+        time.sleep(0.45)
+
+
+def _enum_visible_windows() -> list[tuple[int, str]]:
+    results = []
     user32 = ctypes.windll.user32
-    user32.keybd_event(VK_MEDIA_PLAY_PAUSE, 0, 0, 0)
-    time.sleep(0.05)
-    user32.keybd_event(VK_MEDIA_PLAY_PAUSE, 0, KEYEVENTF_KEYUP, 0)
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
+    def _cb(hwnd, _):
+        try:
+            if user32.IsWindowVisible(hwnd):
+                n = user32.GetWindowTextLengthW(hwnd)
+                if n > 0:
+                    buf = ctypes.create_unicode_buffer(n + 1)
+                    user32.GetWindowTextW(hwnd, buf, n + 1)
+                    title = buf.value.strip()
+                    if title and title not in ("Program Manager", "Microsoft Text Input Application"):
+                        results.append((hwnd, title))
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+    return results
+
+
+def _focus_hwnd(hwnd: int) -> bool:
+    if not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)
+        curr_fg = user32.GetForegroundWindow()
+        if curr_fg == hwnd:
+            return True
+        fg_tid = user32.GetWindowThreadProcessId(curr_fg, None)
+        tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        if fg_tid and tgt_tid and fg_tid != tgt_tid:
+            user32.AttachThreadInput(fg_tid, tgt_tid, True)
+            user32.SetForegroundWindow(hwnd)
+            user32.BringWindowToTop(hwnd)
+            user32.AttachThreadInput(fg_tid, tgt_tid, False)
+        else:
+            user32.SetForegroundWindow(hwnd)
+        time.sleep(0.16)
+        return True
+    except Exception:
+        return False
+
+
+def _save_confirmation(skill_payload: dict, prompt_msg: str) -> str:
+    try:
+        with open(CONFIRM_FILE, "w", encoding="utf-8") as f:
+            json.dump({"payload": skill_payload, "timestamp": time.time(), "prompt": prompt_msg}, f, indent=2)
+    except Exception:
+        pass
+    return f"CONFIRMATION_REQUIRED: {prompt_msg}"
+
+
+def _pop_confirmation() -> dict | None:
+    if not os.path.exists(CONFIRM_FILE):
+        return None
+    try:
+        with open(CONFIRM_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        os.remove(CONFIRM_FILE)
+        if time.time() - float(data.get("timestamp", 0)) < 180:
+            return data.get("payload")
+    except Exception:
+        pass
+    return None
+
+
+def has_pending_confirmation() -> bool:
+    if not os.path.exists(CONFIRM_FILE):
+        return False
+    try:
+        with open(CONFIRM_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return (time.time() - float(data.get("timestamp", 0))) < 180
+    except Exception:
+        return False
+
+
+save_pending_confirmation = _save_confirmation
+pop_pending_confirmation = _pop_confirmation
+
+
+# =====================================================================
+# 2. SQLITE TRACKER, REVERSIBLE UNDO TRAIL & AUX COMPATIBILITY FILES
+# =====================================================================
 def init_sqlite_db():
     try:
         conn = sqlite3.connect(DB_FILE)
@@ -205,17 +1041,6 @@ def init_sqlite_db():
                 undo_payload TEXT DEFAULT ''
             )
         """)
-        cur.execute("SELECT COUNT(*) FROM projects")
-        if cur.fetchone()[0] == 0:
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-            cur.executemany(
-                "INSERT INTO projects (project_name, task, status, updated_at) VALUES (?, ?, ?, ?)",
-                [
-                    ("ESP32 MP3 Recorder", "Finalize I2S mic (INMP441) + SD card SPI pinout schematic", "TODO", now_str),
-                    ("ESP32 MP3 Recorder", "Write DMA ring-buffer WAV/MP3 recording firmware", "TODO", now_str),
-                    ("JARVIS Core", "Complete Stage 1 CDP Browser & Stage 2 SQLite Tracker", "IN_PROGRESS", now_str),
-                ],
-            )
         conn.commit()
         conn.close()
     except Exception as e:
@@ -226,25 +1051,10 @@ def ensure_aux_files():
     try:
         if not os.path.exists(INSTRUCTIONS_FILE):
             with open(INSTRUCTIONS_FILE, "w", encoding="utf-8") as f:
-                f.write(
-                    "# JARVIS STANDING INSTRUCTIONS\n"
-                    "- Execute user commands deterministically using skills.\n"
-                    "- Always stay inside the user's current browser instead of switching browsers.\n"
-                    "- If a requested site is already open in any tab or window, switch to it instead of opening duplicates.\n"
-                )
+                f.write("# JARVIS STANDING INSTRUCTIONS\n- Stay inside the user's current browser and reuse open tabs.\n")
         if not os.path.exists(MEMORY_FILE):
             with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-                json.dump(
-                    {
-                        "preferred_browser": "brave",
-                        "last_active_browser": "brave",
-                        "last_active_site": "",
-                        "facts": [],
-                        "session_history": [],
-                    },
-                    f,
-                    indent=2,
-                )
+                json.dump({"preferred_browser": "brave", "last_active_browser": "brave", "last_active_site": "", "facts": [], "session_history": []}, f, indent=2)
         if not os.path.exists(SCHEDULES_FILE):
             with open(SCHEDULES_FILE, "w", encoding="utf-8") as f:
                 json.dump([], f, indent=2)
@@ -252,15 +1062,15 @@ def ensure_aux_files():
             with open(WORKSPACE_FILE, "w", encoding="utf-8") as f:
                 f.write("")
         init_sqlite_db()
-    except Exception as e:
-        print(f"[Skills Init Warning] {e}")
+    except Exception:
+        pass
 
 
 def log_reversible_action(skill: str, description: str, undo_type: str = "", undo_payload: str = ""):
     try:
+        init_sqlite_db()
         conn = sqlite3.connect(DB_FILE)
-        cur = conn.cursor()
-        cur.execute(
+        conn.execute(
             "INSERT INTO action_log (timestamp, skill, description, undo_type, undo_payload) VALUES (?, ?, ?, ?, ?)",
             (datetime.now().strftime("%H:%M:%S"), skill, description, undo_type, undo_payload),
         )
@@ -272,14 +1082,15 @@ def log_reversible_action(skill: str, description: str, undo_type: str = "", und
 
 def undo_last_action() -> str:
     try:
+        init_sqlite_db()
         conn = sqlite3.connect(DB_FILE)
         cur = conn.cursor()
         cur.execute("SELECT id, skill, description, undo_type, undo_payload FROM action_log ORDER BY id DESC LIMIT 1")
         row = cur.fetchone()
         if not row:
             conn.close()
-            return "Jarvis says: No recent actions recorded in the undo trail, sir."
-        log_id, skill, desc, u_type, u_payload = row
+            return "No recent reversible actions in the undo trail."
+        log_id, _, desc, u_type, u_payload = row
         cur.execute("DELETE FROM action_log WHERE id = ?", (log_id,))
         conn.commit()
         conn.close()
@@ -289,45 +1100,22 @@ def undo_last_action() -> str:
             for _ in range(count):
                 _send_ctrl_shortcut("t", shift=True)
                 time.sleep(0.18)
-            return f"Jarvis says: Reversed '{desc}' by restoring {count} closed browser tab(s), sir."
-        elif u_type == "browser_back":
-            with kb.pressed(Key.alt):
-                kb.press(Key.left)
-                kb.release(Key.left)
-            return f"Jarvis says: Reversed '{desc}' by navigating back."
-        elif u_type == "relaunch_app" and u_payload:
+            return f"Reversed '{desc}' by restoring {count} closed tab(s)."
+        if u_type == "browser_back":
+            _send_key_combo(VK_LEFT, alt=True, extended=True)
+            return f"Reversed '{desc}' by navigating back."
+        if u_type == "relaunch_app" and u_payload:
             subprocess.Popen(f'start "" {u_payload}', shell=True)
-            return f"Jarvis says: Reversed '{desc}' by relaunching {u_payload}."
-        return f"Jarvis says: Logged action '{desc}' removed from trail."
+            return f"Reversed '{desc}' by relaunching '{u_payload}'."
+        return f"Removed '{desc}' from undo trail."
     except Exception as e:
-        return f"Jarvis says: Undo error: {e}"
-
-
-def save_pending_confirmation(skill_payload: dict, prompt_msg: str) -> str:
-    try:
-        with open(CONFIRM_FILE, "w", encoding="utf-8") as f:
-            json.dump({"payload": skill_payload, "timestamp": time.time(), "prompt": prompt_msg}, f, indent=2)
-    except Exception:
-        pass
-    return f"Jarvis says: [CONFIRMATION GATE] {prompt_msg} (Say 'confirm' or 'cancel')."
-
-
-def pop_pending_confirmation() -> dict | None:
-    if not os.path.exists(CONFIRM_FILE):
-        return None
-    try:
-        with open(CONFIRM_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        os.remove(CONFIRM_FILE)
-        if time.time() - float(data.get("timestamp", 0)) < 180:
-            return data.get("payload")
-    except Exception:
-        pass
-    return None
+        return f"ERROR: Undo failed: {e}"
 
 
 def get_pushback_context() -> str:
     try:
+        if not os.path.exists(DB_FILE):
+            return ""
         conn = sqlite3.connect(DB_FILE)
         cur = conn.cursor()
         cur.execute("SELECT exam_name, exam_date FROM exams WHERE status = 'UPCOMING' ORDER BY exam_date ASC LIMIT 1")
@@ -335,87 +1123,61 @@ def get_pushback_context() -> str:
         cur.execute("SELECT subject, chapter FROM syllabus WHERE status != 'COMPLETED' LIMIT 2")
         syl_rows = cur.fetchall()
         conn.close()
-
-        reminders = []
+        parts = []
         if exam_row:
-            reminders.append(f"upcoming exam '{exam_row[0]}' on {exam_row[1]}")
+            parts.append(f"upcoming exam '{exam_row[0]}' on {exam_row[1]}")
         if syl_rows:
-            pending_list = ", ".join([f"{r[0]} ({r[1]})" for r in syl_rows])
-            reminders.append(f"pending syllabus: {pending_list}")
-        return "; ".join(reminders)
+            parts.append("pending syllabus: " + ", ".join(f"{r[0]} ({r[1]})" for r in syl_rows))
+        return "; ".join(parts)
     except Exception:
         return ""
 
 
 def get_system_status_report() -> str:
-    cpu_str = "Nominal"
-    ram_str = "Unknown"
-    bat_str = "AC Power"
-    disk_str = "Unknown"
-
+    cpu_str, ram_str, bat_str, disk_str = "Nominal", "Unknown", "AC Power", "Unknown"
     try:
         import psutil
-        cpu_pct = psutil.cpu_percent(interval=0.15)
-        cpu_str = f"{cpu_pct:.0f}% load"
+        cpu_str = f"{psutil.cpu_percent(interval=0.15):.0f}% load"
     except Exception:
         pass
-
     try:
         class MEMORYSTATUSEX(ctypes.Structure):
             _fields_ = [
-                ("dwLength", ctypes.c_ulong),
-                ("dwMemoryLoad", ctypes.c_ulong),
-                ("ullTotalPhys", ctypes.c_ulonglong),
-                ("ullAvailPhys", ctypes.c_ulonglong),
-                ("ullTotalPageFile", ctypes.c_ulonglong),
-                ("ullAvailPageFile", ctypes.c_ulonglong),
-                ("ullTotalVirtual", ctypes.c_ulonglong),
-                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
                 ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
             ]
-        mem_stat = MEMORYSTATUSEX()
-        mem_stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem_stat))
-        total_gb = mem_stat.ullTotalPhys / (1024 ** 3)
-        used_gb = (mem_stat.ullTotalPhys - mem_stat.ullAvailPhys) / (1024 ** 3)
-        ram_str = f"{mem_stat.dwMemoryLoad}% ({used_gb:.1f}/{total_gb:.1f} GB)"
+        m = MEMORYSTATUSEX()
+        m.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        ram_str = f"{m.dwMemoryLoad}% ({(m.ullTotalPhys - m.ullAvailPhys)/(1024**3):.1f}/{m.ullTotalPhys/(1024**3):.1f} GB)"
     except Exception:
         pass
-
     try:
         class SYSTEM_POWER_STATUS(ctypes.Structure):
             _fields_ = [
-                ("ACLineStatus", ctypes.c_byte),
-                ("BatteryFlag", ctypes.c_byte),
-                ("BatteryLifePercent", ctypes.c_byte),
-                ("SystemStatusFlag", ctypes.c_byte),
-                ("BatteryLifeTime", ctypes.c_ulong),
-                ("BatteryFullLifeTime", ctypes.c_ulong),
+                ("ACLineStatus", ctypes.c_byte), ("BatteryFlag", ctypes.c_byte),
+                ("BatteryLifePercent", ctypes.c_byte), ("SystemStatusFlag", ctypes.c_byte),
+                ("BatteryLifeTime", ctypes.c_ulong), ("BatteryFullLifeTime", ctypes.c_ulong),
             ]
-        pwr = SYSTEM_POWER_STATUS()
-        if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(pwr)):
-            pct = pwr.BatteryLifePercent
-            charging = "Charging" if pwr.ACLineStatus == 1 else "Discharging"
-            if pct <= 100:
-                bat_str = f"{pct}% ({charging})"
+        p = SYSTEM_POWER_STATUS()
+        if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(p)) and 0 <= p.BatteryLifePercent <= 100:
+            bat_str = f"{p.BatteryLifePercent}% ({'Charging' if p.ACLineStatus == 1 else 'Discharging'})"
     except Exception:
         pass
-
     try:
-        import shutil
-        total, used, free = shutil.disk_usage(BASE_DIR)
-        disk_str = f"{free // (1024 ** 3)} GB free on drive"
+        _, _, free = shutil.disk_usage(BASE_DIR)
+        disk_str = f"{free // (1024 ** 3)} GB free"
     except Exception:
         pass
-
-    cdp_online = "ONLINE (Port 9222)" if _cdp_get_tabs() else "STANDBY (Pixel+HitTest Mode)"
-    return (
-        f"Jarvis says: All systems operational, sir. Battery at {bat_str} | "
-        f"CPU: {cpu_str} | Memory: {ram_str} | Storage: {disk_str} | Browser Bridge: {cdp_online}."
-    )
+    cdp = "ONLINE (9222)" if _cdp_get_tabs() else "STANDBY (UIA)"
+    return f"Battery: {bat_str} | CPU: {cpu_str} | RAM: {ram_str} | Disk: {disk_str} | CDP: {cdp}."
 
 
 def get_daily_briefing() -> str:
+    init_sqlite_db()
     now_str = datetime.now().strftime("%A, %d %B %Y (%I:%M %p)")
     try:
         conn = sqlite3.connect(DB_FILE)
@@ -432,38 +1194,17 @@ def get_daily_briefing() -> str:
     except Exception:
         exams, done_syl, pending_syl, proj_tasks = [], {}, [], []
 
-    schedules = []
-    try:
-        with open(SCHEDULES_FILE, "r", encoding="utf-8") as f:
-            schedules = [s for s in json.load(f) if not s.get("done")]
-    except Exception:
-        pass
-
-    parts = [f"Good day, sir. Briefing for {now_str}:"]
-    if exams:
-        ex_str = "; ".join([f"{e[0]} on {e[1]}" + (f" ({e[2]})" if e[2] else "") for e in exams])
-        parts.append(f"Upcoming Exams: {ex_str}.")
-    else:
-        parts.append("Exams: No datesheets logged yet.")
-
+    parts = [f"Briefing for {now_str}:"]
+    parts.append("Exams: " + ("; ".join(f"{e[0]} on {e[1]}" for e in exams) if exams else "None logged."))
     if pending_syl:
-        p_str = ", ".join([f"{s[0]}: {s[1]}" for s in pending_syl])
-        parts.append(f"Active Syllabus Targets: {p_str} (Completed chapters: {done_syl or '0'}).")
-    else:
-        parts.append("Syllabus: All logged chapters complete or awaiting entries.")
-
+        parts.append("Pending Syllabus: " + ", ".join(f"{s[0]}: {s[1]}" for s in pending_syl) + f" (Done: {done_syl or 0}).")
     if proj_tasks:
-        pr_str = "; ".join([f"[{p[0]}] {p[1]} ({p[2]})" for p in proj_tasks])
-        parts.append(f"Workshop & Projects: {pr_str}.")
-
-    if schedules:
-        sc_str = ", ".join([f"{s['command']} at {s['time']}" for s in schedules[:3]])
-        parts.append(f"Pending Timers: {sc_str}.")
-
-    return "Jarvis says: " + " | ".join(parts)
+        parts.append("Projects: " + "; ".join(f"[{p[0]}] {p[1]} ({p[2]})" for p in proj_tasks) + ".")
+    return " | ".join(parts)
 
 
 def manage_sqlite_tracker(args: dict) -> str:
+    init_sqlite_db()
     category = str(args.get("category", "project")).strip().lower()
     action = str(args.get("action", "add")).strip().lower()
     title = str(args.get("title") or args.get("chapter") or args.get("task") or args.get("exam_name") or "").strip()
@@ -471,67 +1212,157 @@ def manage_sqlite_tracker(args: dict) -> str:
     date_or_status = str(args.get("date") or args.get("status") or "").strip()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
+    if action in ("list", "query", "status", "show"):
+        return get_daily_briefing()
     try:
         conn = sqlite3.connect(DB_FILE)
         cur = conn.cursor()
-
-        if action in ["list", "query", "status", "show"]:
-            conn.close()
-            return get_daily_briefing()
-
         if "exam" in category:
-            if action in ["complete", "done", "delete", "remove"]:
+            if action in ("complete", "done", "delete", "remove"):
                 cur.execute("UPDATE exams SET status = 'DONE' WHERE LOWER(exam_name) LIKE ?", (f"%{title.lower()}%",))
                 conn.commit()
                 conn.close()
-                return f"Jarvis says: Marked exam '{title}' as completed, sir."
-            cur.execute(
-                "INSERT INTO exams (exam_name, exam_date, notes, status) VALUES (?, ?, ?, 'UPCOMING')",
-                (title or subject_or_proj, date_or_status or "TBD", str(args.get("notes", ""))),
-            )
+                return f"Marked exam '{title}' as done."
+            cur.execute("INSERT INTO exams (exam_name, exam_date, notes, status) VALUES (?, ?, ?, 'UPCOMING')", (title or subject_or_proj, date_or_status or "TBD", str(args.get("notes", ""))))
             conn.commit()
             conn.close()
-            return f"Jarvis says: Logged exam '{title or subject_or_proj}' ({date_or_status or 'TBD'}) into your datesheet."
-
-        elif "syllabus" in category or "study" in category or "chapter" in category:
-            status_val = "COMPLETED" if (action in ["complete", "done", "finish"] or "complete" in date_or_status.lower()) else "PENDING"
+            return f"Logged exam '{title or subject_or_proj}' ({date_or_status or 'TBD'})."
+        if any(k in category for k in ("syllabus", "study", "chapter")):
+            st = "COMPLETED" if (action in ("complete", "done", "finish") or "complete" in date_or_status.lower()) else "PENDING"
             cur.execute("SELECT id FROM syllabus WHERE LOWER(chapter) LIKE ?", (f"%{title.lower()}%",))
-            existing = cur.fetchone()
-            if existing:
-                cur.execute("UPDATE syllabus SET status = ?, updated_at = ? WHERE id = ?", (status_val, now_str, existing[0]))
+            ex = cur.fetchone()
+            if ex:
+                cur.execute("UPDATE syllabus SET status = ?, updated_at = ? WHERE id = ?", (st, now_str, ex[0]))
             else:
-                cur.execute(
-                    "INSERT INTO syllabus (subject, chapter, status, updated_at) VALUES (?, ?, ?, ?)",
-                    (subject_or_proj, title, status_val, now_str),
-                )
+                cur.execute("INSERT INTO syllabus (subject, chapter, status, updated_at) VALUES (?, ?, ?, ?)", (subject_or_proj, title, st, now_str))
             conn.commit()
             conn.close()
-            return f"Jarvis says: Updated syllabus tracker — {subject_or_proj}: '{title}' is now {status_val}."
-
+            return f"Syllabus updated — {subject_or_proj}: '{title}' -> {st}."
+        st = "DONE" if (action in ("complete", "done", "finish") or "done" in date_or_status.lower()) else "TODO"
+        cur.execute("SELECT id FROM projects WHERE LOWER(task) LIKE ?", (f"%{title.lower()}%",))
+        ex = cur.fetchone()
+        if ex:
+            cur.execute("UPDATE projects SET status = ?, updated_at = ? WHERE id = ?", (st, now_str, ex[0]))
         else:
-            status_val = "DONE" if (action in ["complete", "done", "finish"] or "done" in date_or_status.lower()) else "TODO"
-            cur.execute("SELECT id FROM projects WHERE LOWER(task) LIKE ?", (f"%{title.lower()}%",))
-            existing = cur.fetchone()
-            if existing:
-                cur.execute("UPDATE projects SET status = ?, updated_at = ? WHERE id = ?", (status_val, now_str, existing[0]))
-            else:
-                cur.execute(
-                    "INSERT INTO projects (project_name, task, status, updated_at) VALUES (?, ?, ?, ?)",
-                    (subject_or_proj, title, status_val, now_str),
-                )
-            conn.commit()
-            conn.close()
-            return f"Jarvis says: Workshop tracker updated for [{subject_or_proj}] — '{title}' ({status_val})."
+            cur.execute("INSERT INTO projects (project_name, task, status, updated_at) VALUES (?, ?, ?, ?)", (subject_or_proj, title, st, now_str))
+        conn.commit()
+        conn.close()
+        return f"Project updated — [{subject_or_proj}] '{title}' -> {st}."
     except Exception as e:
-        return f"Jarvis says: Tracker database error: {e}"
+        return f"ERROR: Tracker DB error: {e}"
 
 
-# ==================== CDP + HIT-TEST TAB & PIXEL BUY-BOX ENGINE ====================
+# Legacy JSON/workspace helpers kept for backward compatibility
+def load_instructions() -> str:
+    ensure_aux_files()
+    try:
+        return open(INSTRUCTIONS_FILE, "r", encoding="utf-8").read().strip()
+    except Exception:
+        return ""
 
+
+def load_memory() -> dict:
+    ensure_aux_files()
+    try:
+        return json.load(open(MEMORY_FILE, "r", encoding="utf-8"))
+    except Exception:
+        return {"preferred_browser": "brave", "last_active_browser": "brave", "last_active_site": "", "facts": [], "session_history": []}
+
+
+def update_memory_state(last_browser: str = "", last_site: str = "", turn_entry: str = "") -> None:
+    try:
+        mem = load_memory()
+        if last_browser and last_browser in BROWSER_EXE_MAP:
+            mem["last_active_browser"] = BROWSER_EXE_MAP[last_browser]
+        if last_site:
+            mem["last_active_site"] = last_site
+        if turn_entry:
+            mem["session_history"] = (mem.get("session_history", []) + [turn_entry])[-12:]
+        with open(MEMORY_FILE, "w", encoding="utf-8") as f:
+            json.dump(mem, f, indent=2)
+    except Exception:
+        pass
+
+
+def save_memory_fact(fact: str, key: str = "") -> str:
+    clean = str(fact or "").strip()
+    if not clean:
+        return "Empty memory fact ignored."
+    mem = load_memory()
+    if key:
+        mem[key] = clean
+    else:
+        facts = mem.get("facts", [])
+        if clean not in facts:
+            facts.append(clean)
+        mem["facts"] = facts[-50:]
+    with open(MEMORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(mem, f, indent=2)
+    return f"Saved to memory: {clean}"
+
+
+def load_workspace() -> str:
+    ensure_aux_files()
+    try:
+        return open(WORKSPACE_FILE, "r", encoding="utf-8").read().strip() or "EMPTY"
+    except Exception:
+        return "EMPTY"
+
+
+def append_workspace(source_title: str, text: str) -> None:
+    ensure_aux_files()
+    clean = re.sub(r"\n{3,}", "\n\n", (text or "").strip())
+    if not clean:
+        return
+    with open(WORKSPACE_FILE, "a", encoding="utf-8") as f:
+        f.write(f"\n\n=== [WORKSPACE SOURCE: {source_title} | {datetime.now().strftime('%H:%M:%S')}] ===\n" + clean[:6000])
+
+
+def clear_workspace_file() -> None:
+    with open(WORKSPACE_FILE, "w", encoding="utf-8") as f:
+        f.write("")
+
+
+def add_schedule(when: str, command: str) -> str:
+    ensure_aux_files()
+    try:
+        wc = re.sub(r"\s+", "", when.strip().lower()).replace("minutes", "m").replace("minute", "m").replace("mins", "m").replace("min", "m")
+        target_time = (datetime.now() + timedelta(minutes=max(1, int(wc.lstrip("+")[:-1])))).strftime("%H:%M") if wc.endswith("m") else wc
+        schedules = json.load(open(SCHEDULES_FILE, "r", encoding="utf-8"))
+        schedules.append({"time": target_time, "command": command.strip(), "done": False})
+        with open(SCHEDULES_FILE, "w", encoding="utf-8") as f:
+            json.dump(schedules, f, indent=2)
+        return f"Scheduled '{command}' for {target_time}."
+    except Exception as e:
+        return f"ERROR: Schedule error: {e}"
+
+
+def pop_due_schedules() -> list[str]:
+    ensure_aux_files()
+    due = []
+    try:
+        now_hhmm = datetime.now().strftime("%H:%M")
+        schedules = json.load(open(SCHEDULES_FILE, "r", encoding="utf-8"))
+        changed = False
+        for item in schedules:
+            if not item.get("done") and item.get("time", "99:99") <= now_hhmm:
+                item["done"] = True
+                due.append(item.get("command", ""))
+                changed = True
+        if changed:
+            with open(SCHEDULES_FILE, "w", encoding="utf-8") as f:
+                json.dump(schedules, f, indent=2)
+    except Exception:
+        pass
+    return [c for c in due if c]
+
+
+# =====================================================================
+# 3. CDP ENGINE + 4-STAGE FUZZY TAB MATCHER + BROWSER HELPERS
+# =====================================================================
 def _cdp_get_tabs() -> list[dict]:
     try:
-        import requests
-        res = requests.get(f"{CDP_BASE_URL}/json/list", timeout=0.30)
+        res = requests.get(f"{CDP_BASE_URL}/json/list", timeout=0.25)
         if res.status_code == 200:
             return [t for t in res.json() if t.get("type") == "page"]
     except Exception:
@@ -541,1555 +1372,1123 @@ def _cdp_get_tabs() -> list[dict]:
 
 def _cdp_activate_tab(tab_id: str) -> bool:
     try:
-        import requests
-        res = requests.get(f"{CDP_BASE_URL}/json/activate/{tab_id}", timeout=0.35)
-        return res.status_code == 200
+        return requests.get(f"{CDP_BASE_URL}/json/activate/{tab_id}", timeout=0.30).status_code == 200
     except Exception:
         return False
 
 
 def _cdp_close_tab(tab_id: str) -> bool:
     try:
-        import requests
-        res = requests.get(f"{CDP_BASE_URL}/json/close/{tab_id}", timeout=0.35)
-        return res.status_code == 200
+        return requests.get(f"{CDP_BASE_URL}/json/close/{tab_id}", timeout=0.30).status_code == 200
     except Exception:
         return False
 
 
-def _cdp_eval_js(js_expression: str, active_window: str = "") -> str | None:
+
+
+def _cdp_eval_js(js_expression: str, active_window: str = "", tab_id: str = "") -> str | None:
     tabs = _cdp_get_tabs()
     if not tabs:
         return None
-    target_tab = tabs[0]
-    al = (active_window or "").lower()
-    for t in tabs:
-        t_title = (t.get("title") or "").lower()
-        if t_title and t_title[:15] in al:
-            target_tab = t
-            break
-
+    target_tab = next((t for t in tabs if tab_id and t.get("id") == tab_id), None)
+    if target_tab is None:
+        al = (active_window or "").lower()
+        target_tab = next((t for t in tabs if (t.get("title") or "") and (t.get("title") or "").lower()[:15] in al), tabs[0])
     ws_url = target_tab.get("webSocketDebuggerUrl")
     if not ws_url:
         return None
-
     try:
         import websocket
-        ws = websocket.create_connection(ws_url, timeout=1.0)
-        msg = json.dumps({
-            "id": 1,
-            "method": "Runtime.evaluate",
-            "params": {"expression": js_expression, "returnByValue": True},
-        })
-        ws.send(msg)
-        raw_resp = ws.recv()
+        ws = websocket.create_connection(ws_url, timeout=1.5)
+        ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {"expression": js_expression, "returnByValue": True}}))
+        raw = ws.recv()
         ws.close()
-        resp_data = json.loads(raw_resp)
-        return str(resp_data.get("result", {}).get("result", {}).get("value", ""))
+        return str(json.loads(raw).get("result", {}).get("result", {}).get("value", ""))
     except Exception:
         return None
 
 
-def _cdp_smart_click(is_buy_now: bool, active_window: str) -> str | None:
-    if not _cdp_get_tabs():
-        return None
-    js_code = """
-    (function() {
-        const selectors = [
-            '#add-to-cart-button',
-            'input[name="submit.add-to-cart"]',
-            'button[name="submit.add-to-cart"]',
-            '#buy-now-button',
-            'button._2KpZ6l._2U9uOA._3v1-ww'
-        ];
-        for (const sel of selectors) {
-            const el = document.querySelector(sel);
-            if (el) { el.scrollIntoView({block: 'center'}); el.click(); return 'CDP_CLICKED:' + (el.value || el.innerText || sel); }
-        }
-        return '';
-    })();
-    """
-    res = _cdp_eval_js(js_code, active_window)
-    if res and res.startswith("CDP_CLICKED:"):
-        return f"CDP DOM Engine directly clicked '{res.split(':', 1)[1]}'."
+def _cdp_navigate_site(site_key: str, url: str) -> str | None:
+    """Navigates an open tab via CDP without touching the mouse, focus, or clipboard."""
+    for ct in _cdp_get_tabs():
+        if _score_tab_match(site_key, {"title": ct.get("title", ""), "url": ct.get("url", "")}) >= 0.70:
+            if _cdp_eval_js(f"window.location.href = {json.dumps(url)}; 'OK';", tab_id=ct["id"]) == "OK":
+                _cdp_activate_tab(ct["id"])
+                return ct.get("title") or site_key
     return None
 
 
-def _find_ecommerce_button_by_pixel_color(sw: int, sh: int, prefer_buy_now: bool = False) -> tuple[int, int, str] | None:
-    """
-    20ms Zero-DOM Pixel Scanner for Amazon / Flipkart 'Add to Cart' & 'Buy Now' buttons.
-    Even when Google Chrome reports (0 DOM elements), Amazon's Add to Cart button is an unmistakable
-    Golden-Yellow pill (#FFD814 / #F7CA00) located on the right half of the screen (x > 48% sw, y > 180).
-    """
-    try:
-        import mss
-        from PIL import Image
+def _find_app_windows_from_snapshot(app: str, snapshot: dict | None, app_info: dict | None = None) -> list[dict]:
+    if not snapshot:
+        return []
+    norm_app = re.sub(r"[\s_\-]+", " ", (app or "").lower()).strip()
+    key = norm_app.replace(" ", "_")
+    open_apps = snapshot.get("open_apps") or {}
+    windows = snapshot.get("windows") or []
 
-        left_x = int(sw * 0.48)
-        top_y = int(sh * 0.17)
-        crop_w = int(sw * 0.49)
-        crop_h = int(sh * 0.78)
-
-        with mss.MSS() as sct:
-            sct_img = sct.grab({"left": left_x, "top": top_y, "width": crop_w, "height": crop_h})
-            img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
-
-        # Downsample by 4x for a 0.005s scan
-        scale = 4
-        small_w, small_h = max(1, img.width // scale), max(1, img.height // scale)
-        small = img.resize((small_w, small_h))
-        px = small.load()
-
-        yellow_rows = {}
-        orange_rows = {}
-
-        for y in range(small_h):
-            y_xs = []
-            o_xs = []
-            for x in range(small_w):
-                r, g, b = px[x, y]
-                # Amazon Add-to-Cart Golden Yellow (#FFD814 / #F7CA00 / #FFCE12)
-                if r > 225 and 185 <= g <= 232 and b < 65 and (r - b) > 170:
-                    y_xs.append(x)
-                # Amazon Buy-Now / Flipkart Orange (#FFA41C / #FA8900 / #FB641B)
-                elif r > 230 and 100 <= g <= 180 and b < 55 and (r - g) > 55:
-                    o_xs.append(x)
-
-            # A real button spans at least 28px horizontally (7 downsampled pixels)
-            if len(y_xs) >= 7 and (max(y_xs) - min(y_xs)) < 95:
-                yellow_rows[y] = (min(y_xs), max(y_xs))
-            if len(o_xs) >= 7 and (max(o_xs) - min(o_xs)) < 95:
-                orange_rows[y] = (min(o_xs), max(o_xs))
-
-        target_rows = orange_rows if (prefer_buy_now and orange_rows) else (yellow_rows or orange_rows)
-        label = "Buy Now (Orange Button)" if target_rows is orange_rows else "Add to Cart (Yellow Button)"
-
-        if not target_rows:
-            return None
-
-        # Find contiguous vertical band of button rows (at least 2 rows = 8px tall)
-        sorted_ys = sorted(target_rows.keys())
-        best_cluster = []
-        curr_cluster = [sorted_ys[0]]
-        for y in sorted_ys[1:]:
-            if y - curr_cluster[-1] <= 2:
-                curr_cluster.append(y)
-            else:
-                if len(curr_cluster) > len(best_cluster):
-                    best_cluster = curr_cluster
-                curr_cluster = [y]
-        if len(curr_cluster) > len(best_cluster):
-            best_cluster = curr_cluster
-
-        if len(best_cluster) < 2:
-            return None
-
-        mid_y = best_cluster[len(best_cluster) // 2]
-        x1, x2 = target_rows[mid_y]
-        mid_x = (x1 + x2) // 2
-
-        screen_x = left_x + int(mid_x * scale)
-        screen_y = top_y + int(mid_y * scale)
-        return screen_x, screen_y, label
-    except Exception:
-        return None
+    if key in open_apps:
+        hwnd_set = set(open_apps[key].get("hwnds") or [])
+        return [w for w in windows if w["hwnd"] in hwnd_set]
+    if app_info:
+        exe = (app_info.get("exe") or "").lower()
+        disp = (app_info.get("name") or "").lower()
+        hits = [
+            w for w in windows
+            if ((exe and w["exe"] == exe) or (disp and disp in w["title"].lower()))
+            and "sandbox_brain" not in w["title"].lower()
+        ]
+        if hits:
+            return hits
+    kws = APP_WINDOW_KEYWORDS.get(norm_app, [norm_app])
+    return [
+        w for w in windows
+        if any(kw and (kw in w["title"].lower() or kw in w["exe"].lower()) for kw in kws)
+        and "sandbox_brain" not in w["title"].lower()
+    ]
 
 
-def _get_chrome_tabs_via_hittest(sw: int, active_window: str) -> list[dict]:
-    """
-    Forces Google Chrome / Brave / Edge to reveal all open tabs in 0.03s by hit-testing
-    the top tab strip at (x, 18) via ControlFromPoint, bypassing Chrome's 0-DOM-element block!
-    """
+def _ensure_browser_foreground(snapshot: dict | None = None, preferred_browser: str = "") -> tuple[int, str, dict | None]:
+    browsers = (snapshot or {}).get("browsers") or []
+    if browsers:
+        chosen = None
+        if preferred_browser:
+            pb = preferred_browser.lower()
+            chosen = next((b for b in browsers if pb in b["browser"].lower()), None)
+        if not chosen:
+            chosen = next((b for b in browsers if b["state"] == "ACTIVE"), None) or next((b for b in browsers if b["state"] == "OPEN"), None) or browsers[0]
+        _focus_hwnd(chosen["hwnd"])
+        return chosen["hwnd"], chosen["window_title"], chosen
+
+    markers = ("brave", "google chrome", "chrome", "microsoft edge", "mozilla firefox", "firefox")
+    for hwnd, title in _enum_visible_windows():
+        if any(b in title.lower() for b in markers):
+            _focus_hwnd(hwnd)
+            return hwnd, title, None
+    return 0, "", None
+
+
+def _scan_browser_tabs_uia(window_title: str) -> list[dict]:
     if not HAS_UIA:
         return []
-    tabs = []
-    seen_bounds = set()
-    active_low = (active_window or "").lower().strip()
-    # Strip browser suffix from OS window title so we can match the active tab title accurately
-    clean_win_title = re.sub(r"\s*-\s*(?:google\s+chrome|brave|microsoft\s+edge|mozilla\s+firefox).*$", "", active_low, flags=re.I).strip()
-
+    sw = max(800, get_screen_metrics()[0])
+    clean_win = re.sub(r"\s*-\s*(?:google\s+chrome|brave|microsoft\s+edge|mozilla\s+firefox).*$", "", (window_title or "").lower(), flags=re.I).strip()
+    tabs, seen = [], set()
     try:
         with auto.UIAutomationInitializerInThread():
-            # Probe points along the top tab bar (y=18) to wake up Chrome's TabStrip container
-            tab_strip_container = None
-            for probe_x in [120, 260, 420, 600]:
-                if probe_x >= sw - 160:
+            tab_strip = None
+            for px in (80, 180, 300, 440, 580):
+                if px >= sw - 180:
                     break
-                ctrl = auto.ControlFromPoint(probe_x, 18)
-                if not ctrl:
-                    continue
-                curr = ctrl
+                curr = auto.ControlFromPoint(px, 18)
                 for _ in range(5):
                     if not curr:
                         break
-                    ct_name = curr.ControlTypeName
-                    if ct_name == "TabControl":
-                        tab_strip_container = curr
+                    if curr.ControlTypeName == "TabControl":
+                        tab_strip = curr
                         break
-                    if ct_name == "TabItemControl":
-                        parent = curr.GetParentControl()
-                        if parent:
-                            tab_strip_container = parent
-                            break
+                    if curr.ControlTypeName == "TabItemControl":
+                        tab_strip = curr.GetParentControl()
+                        break
                     curr = curr.GetParentControl()
-                if tab_strip_container:
+                if tab_strip:
                     break
-
-            raw_tab_ctrls = []
-            if tab_strip_container:
-                for child in tab_strip_container.GetChildren():
-                    if child.ControlTypeName == "TabItemControl":
-                        raw_tab_ctrls.append(child)
+            raw_items = []
+            if tab_strip:
+                for ch in tab_strip.GetChildren():
+                    if ch.ControlTypeName == "TabItemControl":
+                        raw_items.append(ch)
                     else:
-                        for sub in child.GetChildren():
-                            if sub.ControlTypeName == "TabItemControl":
-                                raw_tab_ctrls.append(sub)
+                        raw_items.extend(s for s in ch.GetChildren() if s.ControlTypeName == "TabItemControl")
             else:
-                # Direct sweep across the tab bar if container wasn't wrapped in TabControl
-                for px in range(70, sw - 180, 85):
-                    c = auto.ControlFromPoint(px, 18)
+                for px in range(60, sw - 180, 36):
+                    c = auto.ControlFromPoint(px, 16)
                     while c and c.ControlTypeName != "TabItemControl":
                         c = c.GetParentControl()
                     if c and c.ControlTypeName == "TabItemControl":
-                        raw_tab_ctrls.append(c)
+                        raw_items.append(c)
 
-            idx = 1
-            for tc in raw_tab_ctrls:
+            for tc in raw_items:
                 try:
                     r = tc.BoundingRectangle
-                    if r.width() < 20 or r.top > 60:
+                    if r.width() < 18 or r.top > 65:
                         continue
-                    b_key = (int(r.left) // 12, int(r.right) // 12)
-                    if b_key in seen_bounds:
+                    key = (int(r.left) // 10, int(r.right) // 10)
+                    if key in seen:
                         continue
-                    seen_bounds.add(b_key)
-
+                    seen.add(key)
                     t_name = (tc.Name or "").strip()
-                    t_low = t_name.lower()
-                    cx = int((r.left + r.right) / 2)
-                    cy = int((r.top + r.bottom) / 2)
-
-                    is_sel = False
+                    if not t_name:
+                        continue
+                    is_act = False
                     try:
-                        sel_pat = tc.GetSelectionItemPattern()
-                        if sel_pat and sel_pat.IsSelected:
-                            is_sel = True
+                        sel = tc.GetSelectionItemPattern()
+                        is_act = bool(sel and sel.IsSelected)
                     except Exception:
                         pass
-                    if not is_sel and clean_win_title and t_low:
-                        if clean_win_title[:16] in t_low or t_low[:16] in clean_win_title:
-                            is_sel = True
-
-                    tabs.append({
-                        "index": idx,
-                        "id": "TabItem",
-                        "text": t_name,
-                        "cx": cx,
-                        "cy": cy,
-                        "bounds": [int(r.left), int(r.top), int(r.right), int(r.bottom)],
-                        "is_active": is_sel,
-                    })
-                    idx += 1
+                    if not is_act:
+                        try:
+                            leg = tc.GetLegacyIAccessiblePattern()
+                            is_act = bool(leg and (int(leg.State) & 0x2))
+                        except Exception:
+                            pass
+                    if not is_act and clean_win:
+                        tl = t_name.lower()
+                        is_act = (clean_win[:16] in tl) or (tl[:16] in clean_win)
+                    tabs.append({"title": t_name, "url": "", "cx": int((r.left + r.right) / 2), "cy": int((r.top + r.bottom) / 2), "is_active": is_act})
                 except Exception:
                     continue
     except Exception:
         pass
+    tabs.sort(key=lambda t: t["cx"])
+    for idx, t in enumerate(tabs):
+        t["index"] = idx
     return tabs
 
 
-def load_instructions() -> str:
-    ensure_aux_files()
-    try:
-        with open(INSTRUCTIONS_FILE, "r", encoding="utf-8") as f:
-            return f.read().strip()
-    except Exception:
-        return ""
-
-
-def load_memory() -> dict:
-    ensure_aux_files()
-    try:
-        with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if "preferred_browser" not in data or data["preferred_browser"] == "default":
-                data["preferred_browser"] = "brave"
-            if "last_active_browser" not in data:
-                data["last_active_browser"] = data.get("preferred_browser", "brave")
-            if "session_history" not in data:
-                data["session_history"] = []
-            return data
-    except Exception:
-        return {
-            "preferred_browser": "brave",
-            "last_active_browser": "brave",
-            "last_active_site": "",
-            "facts": [],
-            "session_history": [],
-        }
-
-
-def update_memory_state(last_browser: str = "", last_site: str = "", turn_entry: str = "") -> None:
-    ensure_aux_files()
-    try:
-        mem = load_memory()
-        if last_browser and last_browser in BROWSER_EXE_MAP:
-            mem["last_active_browser"] = BROWSER_EXE_MAP[last_browser]
-        if last_site:
-            mem["last_active_site"] = last_site
-        if turn_entry:
-            hist = mem.get("session_history", [])
-            hist.append(turn_entry)
-            mem["session_history"] = hist[-12:]
-        with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(mem, f, indent=2)
-    except Exception:
-        pass
-
-
-def save_memory_fact(fact: str, key: str = "") -> str:
-    ensure_aux_files()
-    try:
-        fact_clean = str(fact or "").strip()
-        if not fact_clean:
-            return "Empty memory fact ignored."
-        mem = load_memory()
-        if key:
-            mem[key] = fact_clean
-        else:
-            facts = mem.get("facts", [])
-            if fact_clean not in facts:
-                facts.append(fact_clean)
-            mem["facts"] = facts[-50:]
-        with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(mem, f, indent=2)
-        print(f"[Memory Updated] Saved to {MEMORY_FILE}: {fact_clean}")
-        return f"Saved to memory: {fact_clean}"
-    except Exception as e:
-        return f"Memory error: {e}"
-
-
-def load_workspace() -> str:
-    ensure_aux_files()
-    try:
-        with open(WORKSPACE_FILE, "r", encoding="utf-8") as f:
-            content = f.read().strip()
-            return content if content else "EMPTY"
-    except Exception:
-        return "EMPTY"
-
-
-def append_workspace(source_title: str, text: str) -> None:
-    ensure_aux_files()
-    clean_text = re.sub(r"\n{3,}", "\n\n", (text or "").strip())
-    if not clean_text:
-        return
-    timestamp = datetime.now().strftime("%H:%M:%S")
-    header = f"\n\n=== [WORKSPACE SOURCE: {source_title} | {timestamp}] ===\n"
-    with open(WORKSPACE_FILE, "a", encoding="utf-8") as f:
-        f.write(header + clean_text[:6000])
-    print(f"[Workspace Updated] Pinned {min(len(clean_text), 6000)} chars from '{source_title}'")
-
-
-def clear_workspace_file() -> None:
-    with open(WORKSPACE_FILE, "w", encoding="utf-8") as f:
-        f.write("")
-    print("[Workspace Cleared] workspace.md wiped clean.")
-
-
-def add_schedule(when: str, command: str) -> str:
-    ensure_aux_files()
-    try:
-        when_clean = (
-            when.strip()
-            .lower()
-            .replace("minutes", "m")
-            .replace("minute", "m")
-            .replace("mins", "m")
-            .replace("min", "m")
-            .replace(" ", "")
-        )
-        if when_clean.endswith("m"):
-            num_str = when_clean.lstrip("+")[:-1]
-            mins = max(1, int(num_str))
-            target_time = (datetime.now() + timedelta(minutes=mins)).strftime("%H:%M")
-        else:
-            target_time = when_clean
-
-        with open(SCHEDULES_FILE, "r", encoding="utf-8") as f:
-            schedules = json.load(f)
-
-        schedules.append({
-            "time": target_time,
-            "command": command.strip(),
-            "done": False,
-        })
-        with open(SCHEDULES_FILE, "w", encoding="utf-8") as f:
-            json.dump(schedules, f, indent=2)
-        print(f"[Schedule Updated] Added '{command}' at {target_time} in {SCHEDULES_FILE}")
-        return f"Scheduled '{command}' for {target_time}."
-    except Exception as e:
-        return f"Schedule error: {e}"
-
-
-def pop_due_schedules() -> list[str]:
-    ensure_aux_files()
-    due_commands = []
-    try:
-        now_hhmm = datetime.now().strftime("%H:%M")
-        with open(SCHEDULES_FILE, "r", encoding="utf-8") as f:
-            schedules = json.load(f)
-
-        changed = False
-        for item in schedules:
-            if not item.get("done") and item.get("time") <= now_hhmm:
-                item["done"] = True
-                due_commands.append(item.get("command", ""))
-                changed = True
-
-        if changed:
-            with open(SCHEDULES_FILE, "w", encoding="utf-8") as f:
-                json.dump(schedules, f, indent=2)
-    except Exception:
-        pass
-    return [c for c in due_commands if c]
-
-
-def get_screen_metrics() -> tuple[int, int]:
-    try:
-        sw = int(ctypes.windll.user32.GetSystemMetrics(0))
-        sh = int(ctypes.windll.user32.GetSystemMetrics(1))
-        return max(200, sw), max(200, sh)
-    except Exception:
-        return 1920, 1080
-
-
-def detect_browser_from_title(window_title: str) -> str:
-    wl = (window_title or "").lower()
-    if "brave" in wl:
-        return "brave"
-    if "edge" in wl:
-        return "msedge"
-    if "chrome" in wl:
-        return "chrome"
-    if "firefox" in wl or "mozilla" in wl:
-        return "firefox"
-    return ""
-
-
-def find_os_window_by_keyword(keyword: str) -> tuple[int, str] | None:
-    kw = (keyword or "").strip().lower()
-    if not kw:
-        return None
-    matches = []
-    user32 = ctypes.windll.user32
-    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-
-    def _enum_cb(hwnd, _):
-        try:
-            if user32.IsWindowVisible(hwnd):
-                length = user32.GetWindowTextLengthW(hwnd)
-                if length > 0:
-                    buf = ctypes.create_unicode_buffer(length + 1)
-                    user32.GetWindowTextW(hwnd, buf, length + 1)
-                    title = buf.value.strip()
-                    tl = title.lower()
-                    if kw in tl and not any(ig in tl for ig in ["jarvis — live session", "laptop_client.py" , "jarvis hud"]):
-                        matches.append((hwnd, title))
-        except Exception:
-            pass
-        return True
-
-    try:
-        cb = WNDENUMPROC(_enum_cb)
-        user32.EnumWindows(cb, 0)
-    except Exception:
-        pass
-
-    if matches:
-        for hwnd, title in matches:
-            if "brave" in title.lower():
-                return hwnd, title
-        return matches[0]
-    return None
-
-
-def focus_os_window(hwnd: int) -> bool:
-    if not hwnd:
-        return False
-    try:
-        user32 = ctypes.windll.user32
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, 9)
-        curr_fg = user32.GetForegroundWindow()
-        if curr_fg == hwnd:
-            return True
-        # Use AttachThreadInput instead of tapping Alt so Chrome's 3-dot menu bar is NEVER triggered!
-        fg_thread = user32.GetWindowThreadProcessId(curr_fg, None)
-        target_thread = user32.GetWindowThreadProcessId(hwnd, None)
-        if fg_thread and target_thread and fg_thread != target_thread:
-            user32.AttachThreadInput(fg_thread, target_thread, True)
-            user32.SetForegroundWindow(hwnd)
-            user32.BringWindowToTop(hwnd)
-            user32.AttachThreadInput(fg_thread, target_thread, False)
-        else:
-            user32.SetForegroundWindow(hwnd)
-        time.sleep(0.20)
-        return True
-    except Exception:
-        return False
-
-
-def _smooth_move(target_x: int, target_y: int, duration: float = 0.14):
-    try:
-        start_x, start_y = mouse.position
-        dist = math.hypot(target_x - start_x, target_y - start_y)
-        if dist < 8:
-            mouse.position = (target_x, target_y)
-            return
-        steps = max(6, min(14, int(duration / 0.012)))
-        sleep_step = duration / steps
-        for i in range(1, steps + 1):
-            t = i / steps
-            ease = 1.0 - ((1.0 - t) ** 3)
-            nx = int(start_x + (target_x - start_x) * ease)
-            ny = int(start_y + (target_y - start_y) * ease)
-            mouse.position = (nx, ny)
-            time.sleep(sleep_step)
-        mouse.position = (target_x, target_y)
-    except Exception:
-        mouse.position = (target_x, target_y)
-
-
-def _human_click(target_x: int, target_y: int, settle: float = 0.45, button=Button.left):
-    _smooth_move(target_x, target_y, duration=0.14)
-    time.sleep(0.05)
-    mouse.click(button, 1)
-    if settle > 0:
-        time.sleep(settle)
-
-
-def _precision_trackpad_scroll(direction: str, amount: int, sw: int, sh: int):
-    cx, cy = int(sw * 0.52), int(sh * 0.55)
-    _smooth_move(cx, cy, duration=0.07)
-    time.sleep(0.02)
-
-    sign = 1 if direction == "up" else -1
-    total_wheel_units = max(80, min(1200, int(amount * 90)))
-    frames = 22
-    accumulated = 0.0
-
-    for i in range(1, frames + 1):
-        weight = math.sin(math.pi * (i / frames))
-        step_val = (total_wheel_units / 14.0) * weight
-        accumulated += step_val
-        int_delta = int(round(accumulated))
-        if int_delta != 0:
-            accumulated -= int_delta
-            try:
-                ctypes.windll.user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, sign * int_delta, 0)
-            except Exception:
-                pass
-        time.sleep(0.013)
-
-
-def compute_spatial_zone(bounds: list[int], screen_w: int = 1920, screen_h: int = 1080) -> tuple[str, int, int]:
-    if not bounds or len(bounds) < 4:
-        return "CENTER-MID", screen_w // 2, screen_h // 2
-    x1, y1, x2, y2 = bounds[:4]
-    cx = int((x1 + x2) / 2)
-    cy = int((y1 + y2) / 2)
-
-    if cx < screen_w * 0.36:
-        h_tag = "LEFT"
-    elif cx > screen_w * 0.64:
-        h_tag = "RIGHT"
-    else:
-        h_tag = "CENTER"
-
-    if cy < screen_h * 0.28:
-        v_tag = "TOP"
-    elif cy > screen_h * 0.72:
-        v_tag = "BOTTOM"
-    else:
-        v_tag = "MID"
-
-    return f"{h_tag}-{v_tag}", cx, cy
-
-
-def clean_click_target_and_position(raw_target: str, explicit_pos: str = "") -> tuple[str, str, int | None, str]:
-    t = (raw_target or "").strip()
-    pos = (explicit_pos or "").strip().lower()
-
-    idx_match = re.search(r"(?:#|item\s+|element\s+|number\s+)(\d+)\b", t, flags=re.I)
-    if not idx_match and t.isdigit():
-        idx_match = re.match(r"^(\d+)$", t)
-    extracted_idx = int(idx_match.group(1)) if idx_match else None
-
-    t = re.sub(r"\bl+e+f+t+[-\s]*(?:m+o+s+t+)?\b", "left", t, flags=re.I)
-    t = re.sub(r"\br+i+g+h+t+[-\s]*(?:m+o+s+t+)?\b", "right", t, flags=re.I)
-    t = re.sub(r"\bt+o+p+[-\s]*(?:m+o+s+t+)?\b", "top", t, flags=re.I)
-    t = re.sub(r"\bb+o+t+t+o+m+[-\s]*(?:m+o+s+t+)?\b", "bottom", t, flags=re.I)
-    t = re.sub(r"\b(?:m+i+d+d+l+e+|c+e+n+t+e+r+)\b", "center", t, flags=re.I)
-
-    spatial_pat = r"\b(?:on\s+the\s+|at\s+the\s+|in\s+the\s+|to\s+the\s+)?(top[-\s]?left|top[-\s]?right|bottom[-\s]?left|bottom[-\s]?right|left|right|top|bottom|center)\b(?:\s+side|\s+one|\s+corner)?"
-    m = re.search(spatial_pat, t, flags=re.I)
-    if m:
-        found_pos = m.group(1).lower().replace(" ", "-")
-        if not pos:
-            pos = found_pos
-        t = (t[:m.start()] + " " + t[m.end():]).strip()
-
-    extracted_color = ""
-    color_pat = r"\b(" + "|".join(COLOR_RGB_ANCHORS.keys()) + r")\b"
-    mc = re.search(color_pat, t, flags=re.I)
-    if mc:
-        extracted_color = mc.group(1).lower()
-        t = (t[:mc.start()] + " " + t[mc.end():]).strip()
-
-    t = re.sub(r"\b(?:to\s+enlarge(?:\s+it)?|to\s+open(?:\s+it)?|to\s+view(?:\s+it)?|please|jarvis)\b", "", t, flags=re.I)
-    t = re.sub(r"^(?:that|this|the|a|an|on)\s+", "", t, flags=re.I)
-    t = re.sub(r"\s+(?:that|this|one|button|link|item|side|video|thumbnail|picture|photo|image)$", "", t, flags=re.I)
-    t = re.sub(r"(?:#|item\s+|element\s+|number\s+)\d+\b", "", t, flags=re.I)
-    t = " ".join(t.split()).strip()
-
-    return t, pos, extracted_idx, extracted_color
-
-
-CF_UNICODETEXT = 13
-GMEM_MOVEABLE = 0x0002
-
-
-def _get_clipboard_text() -> str:
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
-    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
-    user32.OpenClipboard.restype = ctypes.c_bool
-    user32.GetClipboardData.argtypes = [ctypes.c_uint]
-    user32.GetClipboardData.restype = ctypes.c_void_p
-    user32.CloseClipboard.argtypes = []
-    user32.CloseClipboard.restype = ctypes.c_bool
-    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
-    kernel32.GlobalLock.restype = ctypes.c_void_p
-    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-    kernel32.GlobalUnlock.restype = ctypes.c_bool
-
-    text = ""
-    for _ in range(5):
-        if user32.OpenClipboard(None):
-            try:
-                handle = user32.GetClipboardData(CF_UNICODETEXT)
-                if handle:
-                    ptr = kernel32.GlobalLock(handle)
-                    if ptr:
-                        try:
-                            text = ctypes.wstring_at(ptr)
-                        finally:
-                            kernel32.GlobalUnlock(handle)
-            finally:
-                user32.CloseClipboard()
-            break
-        time.sleep(0.04)
-    return (text or "").strip()
-
-
-def _set_clipboard_text(text: str) -> bool:
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
-    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
-    user32.OpenClipboard.restype = ctypes.c_bool
-    user32.EmptyClipboard.argtypes = []
-    user32.EmptyClipboard.restype = ctypes.c_bool
-    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
-    user32.SetClipboardData.restype = ctypes.c_void_p
-    user32.CloseClipboard.argtypes = []
-    user32.CloseClipboard.restype = ctypes.c_bool
-    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
-    kernel32.GlobalAlloc.restype = ctypes.c_void_p
-    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
-    kernel32.GlobalLock.restype = ctypes.c_void_p
-    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-    kernel32.GlobalUnlock.restype = ctypes.c_bool
-
-    data = (text or "").encode("utf-16-le") + b"\x00\x00"
-    for _ in range(5):
-        if user32.OpenClipboard(None):
-            try:
-                user32.EmptyClipboard()
-                h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
-                if h_mem:
-                    ptr = kernel32.GlobalLock(h_mem)
-                    if ptr:
-                        ctypes.memmove(ptr, data, len(data))
-                        kernel32.GlobalUnlock(h_mem)
-                        user32.SetClipboardData(CF_UNICODETEXT, h_mem)
-                        return True
-            finally:
-                user32.CloseClipboard()
-            break
-        time.sleep(0.03)
-    return False
-
-
-def _clear_clipboard() -> None:
-    user32 = ctypes.windll.user32
-    for _ in range(5):
-        if user32.OpenClipboard(None):
-            user32.EmptyClipboard()
-            user32.CloseClipboard()
-            break
-        time.sleep(0.04)
-
-
-def _paste_text(text: str, press_enter: bool = True, clear_first: bool = True):
-    time.sleep(0.08)
-    if clear_first:
-        _send_ctrl_shortcut("a")
-        time.sleep(0.04)
-        kb.press(Key.backspace)
-        kb.release(Key.backspace)
-        time.sleep(0.04)
-
-    if _set_clipboard_text(text):
-        _send_ctrl_shortcut("v")
-    else:
-        kb.type(text)
-
-    if press_enter:
-        time.sleep(0.16)
-        kb.press(Key.enter)
-        kb.release(Key.enter)
-        time.sleep(0.6)
-
-
-def _capture_active_screen_text() -> str:
-    _clear_clipboard()
-    time.sleep(0.2)
-
-    sw, sh = get_screen_metrics()
-    target_x, target_y = int(sw * 0.35), int(sh * 0.45)
-    _human_click(target_x, target_y, settle=0.2)
-
-    _send_ctrl_shortcut("a")
-    time.sleep(0.25)
-    _send_ctrl_shortcut("c")
-    time.sleep(0.4)
-
-    mouse.click(Button.left, 1)
-
-    copied = _get_clipboard_text()
-    if not copied:
-        copied = _extract_text_via_uia()
-
-    lines = [" ".join(line.split()) for line in copied.splitlines() if line.strip()]
-    return "\n".join(lines)
-
-
-def _extract_text_via_uia() -> str:
-    if not HAS_UIA:
-        return ""
-    collected = []
-    t_start = time.perf_counter()
-    try:
-        with auto.UIAutomationInitializerInThread():
-            fg = auto.GetForegroundControl()
-            if not fg:
-                return ""
-            queue = [(fg, 0)]
-            while queue and len(" ".join(collected)) < 3500:
-                if (time.perf_counter() - t_start) > 1.2:
-                    break
-                ctrl, depth = queue.pop(0)
-                if depth > 12:
-                    continue
-                try:
-                    c_type = ctrl.ControlTypeName
-                    if c_type in {"TextControl", "DocumentControl", "EditControl"}:
-                        txt = (ctrl.Name or "").strip()
-                        if len(txt) > 20 and txt not in collected:
-                            collected.append(txt)
-                    for child in ctrl.GetChildren()[:25]:
-                        queue.append((child, depth + 1))
-                except Exception:
-                    continue
-    except Exception:
-        pass
-    return " ".join(" ".join(collected).split())
-
-
-def _find_open_browser_tab(keyword: str, indexed_elements: list[dict], sw: int = 1920, active_window: str = "") -> dict | None:
-    kw = (keyword or "").strip().lower()
-    if not kw:
-        return None
-    kw = re.sub(r"^https?://(?:www\.)?", "", kw)
-    kw = kw.split(".")[0].split("/")[0].strip()
-    if len(kw) < 2:
-        return None
-
-    for e in indexed_elements:
-        if e["id"].lower() == "tabitem" or e["cy"] < 55:
-            if kw in e["text"].lower() and "new tab" not in e["text"].lower():
-                return e
-
-    # Fallback: Hit-test Chrome's top tab bar directly if DOM had 0 elements
-    for t in _get_chrome_tabs_via_hittest(sw, active_window):
-        if kw in t["text"].lower() and "new tab" not in t["text"].lower():
-            return t
-    return None
-
-
-def _resolve_sticky_browser(explicit_browser: str, active_window: str) -> str:
-    b_clean = (explicit_browser or "").strip().lower()
-    if b_clean in BROWSER_EXE_MAP:
-        exe = BROWSER_EXE_MAP[b_clean]
-        update_memory_state(last_browser=exe)
-        return exe
-
-    active_b = detect_browser_from_title(active_window)
-    if active_b:
-        update_memory_state(last_browser=active_b)
-        return active_b
-
-    mem = load_memory()
-    saved_b = str(mem.get("last_active_browser") or mem.get("preferred_browser") or "brave").strip().lower()
-    return BROWSER_EXE_MAP.get(saved_b, "brave")
-
-
-def _open_url(url: str, browser: str = "", active_window: str = "", use_address_bar: bool = False):
-    url = (url or "").strip(" .?!,;:")
-    # Always normalize US amazon.com to amazon.in
-    url = re.sub(r"https?://(?:www\.)?amazon\.com\b", "https://www.amazon.in", url, flags=re.I)
-    target_exe = _resolve_sticky_browser(browser, active_window)
-
-    if use_address_bar and detect_browser_from_title(active_window):
-        _send_ctrl_shortcut("l")
-        time.sleep(0.18)
-        _paste_text(url, press_enter=True, clear_first=True)
-        return
-
-    cdp_flag = f"--remote-debugging-port={CDP_PORT} --force-renderer-accessibility" if target_exe in ["brave", "msedge", "chrome"] else ""
-    subprocess.Popen(f'start "" {target_exe} {cdp_flag} "{url}"', shell=True)
-    time.sleep(0.9)
-
-
-def _score_element_color(bounds: list[int], target_color: str, sw: int, sh: int) -> float:
-    if not target_color or target_color not in COLOR_RGB_ANCHORS:
+def _score_tab_match(query: str, tab: dict) -> float:
+    q = re.sub(r"\b(?:tab|the|my|page|website|open)\b", "", (query or "").lower()).strip(" .?!,;:'\"")
+    if not q:
         return 0.0
+    raw_title = re.sub(r"^\(\d+\)\s*", "", (tab.get("title") or "").lower()).strip()
+    raw_url = (tab.get("url") or "").lower()
+    haystack = f"{raw_title} {raw_url}".strip()
+    if not haystack:
+        return 0.0
+    if q in raw_title or (raw_url and q in raw_url):
+        return 0.96
+    for term in TAB_ALIAS_EXPANSIONS.get(q, []):
+        if term in haystack:
+            return 0.93
+    q_toks = [tok for tok in re.split(r"\W+", q) if len(tok) >= 2]
+    h_toks = [tok for tok in re.split(r"\W+", haystack) if len(tok) >= 2]
+    if q_toks and h_toks:
+        hits = sum(1 for qt in q_toks if any(qt in ht or ht in qt for ht in h_toks))
+        if hits == len(q_toks):
+            return 0.90
+        if hits > 0:
+            return 0.65 * (hits / len(q_toks))
+    best = difflib.SequenceMatcher(None, q, raw_title).ratio()
+    words = raw_title.split()
+    nq = max(1, len(q.split()))
+    for ws in (nq, nq + 1):
+        for i in range(max(1, len(words) - ws + 1)):
+            best = max(best, difflib.SequenceMatcher(None, q, " ".join(words[i:i + ws])).ratio())
+    return best
+
+
+def _switch_to_site_tab(site_key: str, snapshot: dict | None = None, preferred_browser: str = "") -> str | None:
+    """Switches to an already-open tab matching site_key (CDP first, then UIA). Returns tab title or None."""
+    if not preferred_browser:
+        for ct in _cdp_get_tabs():
+            if _score_tab_match(site_key, {"title": ct.get("title", ""), "url": ct.get("url", "")}) >= 0.70:
+                if _cdp_activate_tab(ct["id"]):
+                    _ensure_browser_foreground(snapshot, preferred_browser=preferred_browser)
+                    return ct.get("title") or site_key
+
+    hwnd, win_title, browser_entry = _ensure_browser_foreground(snapshot, preferred_browser=preferred_browser)
+    if not hwnd or (preferred_browser and browser_entry and preferred_browser not in browser_entry["browser"].lower()):
+        return None
+    cached = [t for t in ((browser_entry or {}).get("tabs") or []) if t.get("cx") and t.get("cy")]
+    for tab_src in (cached, _scan_browser_tabs_uia(win_title)):
+        if not tab_src:
+            continue
+        scored = sorted(((_score_tab_match(site_key, t), t) for t in tab_src), key=lambda x: -x[0])
+        if scored and scored[0][0] >= 0.55:
+            best = scored[0][1]
+            _click_point(best["cx"], best["cy"], Button.left, settle=0.20)
+            return best["title"]
+    return None
+
+
+def _navigate_in_current_tab(url: str) -> None:
+    _send_ctrl_shortcut("l")
+    time.sleep(0.14)
+    _paste_text(url, press_enter=True, clear_first=True)
+
+
+# =====================================================================
+# 4. CORE TOOL IMPLEMENTATIONS
+# =====================================================================
+def _exec_app_control(args: dict, snapshot: dict | None = None) -> str:
+    action = str(args.get("action", "open")).strip().lower()
+    raw_app = str(args.get("app_name", "")).strip()
+    app = re.sub(r"[\s_\-]+", " ", raw_app.lower()).strip()
+    installed = (snapshot or {}).get("installed_apps") or {}
+    app_info = find_installed_app(app, installed) if (find_installed_app and app) else None
+
+    if action == "open_site":
+        raw_url = str(args.get("url", "")).strip()
+        if not raw_url:
+            return "ERROR: open_site requires a valid website URL."
+        if ("\\" in raw_url or "/" in raw_url) and not raw_url.startswith("http"):
+            return f"ERROR: '{raw_url}' looks like a file/folder path — use open_folder instead."
+        url = raw_url if raw_url.startswith(("http://", "https://")) else "https://" + raw_url
+        url = re.sub(r"https?://(?:www\.)?amazon\.com\b", "https://www.amazon.in", url, flags=re.I)
+        if "." not in url.split("://", 1)[-1].split("/", 1)[0]:
+            return f"ERROR: '{raw_url}' is not a valid domain name."
+        preferred_browser = str(args.get("browser", "")).strip().lower()
+        site_key = app or re.sub(r"^https?://(?:www\.)?", "", url).split(".")[0].split("/")[0].lower()
+
+        if site_key:
+            switched = _switch_to_site_tab(site_key, snapshot=snapshot, preferred_browser=preferred_browser)
+            if switched:
+                update_memory_state(last_site=site_key)
+                return f"Switched to existing '{switched}' tab."
+
+        launch_cmd = APP_LAUNCH_MAP.get(preferred_browser, APP_LAUNCH_MAP["brave"])
+        subprocess.Popen(f'start "" {launch_cmd} "{url}"', shell=True)
+        update_memory_state(last_site=site_key)
+        return f"Opened {url}."
+
+    if action == "open":
+        matched_wins = _find_app_windows_from_snapshot(app, snapshot, app_info=app_info)
+        if matched_wins:
+            w = matched_wins[0]
+            _focus_hwnd(w["hwnd"])
+            return f"{'Restored and focused' if w.get('is_minimized') else 'Switched to'} '{w['title']}' ({w['exe']})."
+        cmd = APP_LAUNCH_MAP.get(app)
+        if cmd:
+            if cmd.startswith("ms-") or cmd.endswith(":"):
+                os.startfile(cmd)
+            else:
+                subprocess.Popen(f'start "" {cmd}', shell=True)
+            return f"Launched '{app}'."
+        if app_info:
+            if app_info.get("app_id"):
+                subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_info['app_id']}"])
+                return f"Launched '{app_info['name']}' from installed Windows apps."
+            if app_info.get("launch"):
+                subprocess.Popen(f'start "" {app_info["launch"]}', shell=True)
+                return f"Launched '{app_info['name']}'."
+        return f"ERROR: App '{raw_app or app}' was not found among installed Windows apps."
+
+    if action == "close":
+        matched_wins = _find_app_windows_from_snapshot(app, snapshot, app_info=app_info)
+        if snapshot is not None and not matched_wins:
+            return f"'{app_info['name'] if app_info else (raw_app or app)}' is already closed."
+        relaunch_cmd = APP_LAUNCH_MAP.get(app) or (app_info.get("launch", "") if app_info else "")
+        if matched_wins:
+            for w in matched_wins:
+                ctypes.windll.user32.PostMessageW(w["hwnd"], 0x0010, 0, 0)
+            time.sleep(0.25)
+            protected_exes = {"brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "explorer.exe", "applicationframehost.exe", "powershell.exe", "cmd.exe"}
+            for w in matched_wins:
+                if ctypes.windll.user32.IsWindow(w["hwnd"]) and w["exe"] not in protected_exes:
+                    subprocess.run(f'taskkill /PID {w["pid"]} /F >nul 2>&1', shell=True)
+            if relaunch_cmd:
+                log_reversible_action("close_app", f"Closed {app}", "relaunch_app", relaunch_cmd)
+            return f"Closed '{app_info['name'] if app_info else app}' ({len(matched_wins)} window(s))."
+        for exe in APP_CLOSE_MAP.get(app, []):
+            subprocess.run(f'taskkill /IM "{exe}" /F >nul 2>&1', shell=True)
+        if relaunch_cmd:
+            log_reversible_action("close_app", f"Closed {app}", "relaunch_app", relaunch_cmd)
+        return f"Closed '{app}'."
+
+    return f"ERROR: Unknown app_control action '{action}'."
+
+
+def _exec_run_terminal_command(args: dict, full_payload: dict) -> str:
+    cmd = str(args.get("command", "")).strip()
+    if not cmd:
+        return "ERROR: No terminal command provided."
+    if DANGEROUS_CMD_PATTERN.search(cmd) and not bool(args.get("_confirmed", False)):
+        return _save_confirmation(full_payload, f"Terminal command '{cmd}' looks destructive and requires confirmation.")
+    try:
+        if shutil.which("wt"):
+            subprocess.Popen(["wt.exe", "powershell.exe", "-NoExit", "-Command", cmd])
+            return f"Opened Windows Terminal and ran: {cmd}"
+        subprocess.Popen(["powershell.exe", "-NoExit", "-Command", cmd], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        return f"Opened PowerShell and ran: {cmd}"
+    except Exception as e:
+        return f"ERROR: Failed to run '{cmd}': {e}"
+
+
+def _exec_window_layout(args: dict, snapshot: dict | None = None) -> str:
+    action = str(args.get("action", "")).strip().lower()
+    show_map = {
+        "minimize": (6, "Minimized"),
+        "maximize": (3, "Maximized"),
+        "restore": (9, "Restored"),
+    }
+    hwnd = int(((snapshot or {}).get("active_window") or {}).get("hwnd") or 0)
+    if not hwnd:
+        try:
+            hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        except Exception:
+            hwnd = 0
+    if action in ("fullscreen", "theater_mode", "next_video"):
+        fg_title = str(((snapshot or {}).get("active_window") or {}).get("title") or "").lower()
+        if not any(k in fg_title for k in ("brave", "chrome", "edge", "firefox", "youtube", "vlc")):
+            _ensure_browser_foreground(snapshot)
+            time.sleep(0.10)
+        if action == "fullscreen":
+            _tap_vk(ord("F"), extended=False)
+            return "Toggled video fullscreen."
+        if action == "theater_mode":
+            _tap_vk(ord("T"), extended=False)
+            return "Toggled theater mode."
+        _send_key_combo(ord("N"), shift=True, extended=False)
+        return "Skipped to next video."
+    if action in show_map:
+        if not hwnd:
+            return "No active window."
+        code, verb = show_map[action]
+        ctypes.windll.user32.ShowWindow(hwnd, code)
+        return f"{verb} active window."
+    combos = {
+        "snap_left": (VK_LEFT, dict(win=True, extended=True), "Snapped window left."),
+        "snap_right": (VK_RIGHT, dict(win=True, extended=True), "Snapped window right."),
+        "show_desktop": (ord("D"), dict(win=True), "Toggled Show Desktop."),
+        "close_window": (VK_F4, dict(alt=True), "Closed active window."),
+        "switch_window": (VK_TAB, dict(alt=True), "Switched window."),
+        "task_view": (VK_TAB, dict(win=True), "Opened Task View."),
+        "next_desktop": (VK_RIGHT, dict(ctrl=True, win=True, extended=True), "Next virtual desktop."),
+        "prev_desktop": (VK_LEFT, dict(ctrl=True, win=True, extended=True), "Previous virtual desktop."),
+        "new_desktop": (ord("D"), dict(ctrl=True, win=True), "Created new virtual desktop."),
+        "close_desktop": (VK_F4, dict(ctrl=True, win=True), "Closed virtual desktop."),
+    }
+    if action in combos:
+        vk, kw, msg = combos[action]
+        _send_key_combo(vk, **kw)
+        return msg
+    return f"ERROR: Unknown window_layout action '{action}'."
+
+
+def _exec_browser_tab_control(args: dict, snapshot: dict | None = None) -> str:
+    action = str(args.get("action", "")).strip().lower()
+    target = str(args.get("target", "")).strip()
+    preferred_browser = str(args.get("browser", "")).strip().lower()
+
+    b_hwnd, b_title, browser_entry = _ensure_browser_foreground(snapshot, preferred_browser=preferred_browser)
+    if not b_hwnd:
+        return "No open browser window detected."
+    if preferred_browser and browser_entry and preferred_browser not in browser_entry["browser"].lower():
+        return f"Browser '{preferred_browser}' is not currently open."
+
+    if action == "next_tab":
+        _send_ctrl_shortcut("tab", shift=False)
+        return "Switched to next tab."
+    if action == "prev_tab":
+        _send_ctrl_shortcut("tab", shift=True)
+        return "Switched to previous tab."
+    if action == "new_tab":
+        _send_ctrl_shortcut("t")
+        return "Opened new tab."
+    if action in ("go_back", "back"):
+        _send_key_combo(VK_LEFT, alt=True, extended=True)
+        return "Navigated back."
+    if action in ("go_forward", "forward"):
+        _send_key_combo(VK_RIGHT, alt=True, extended=True)
+        return "Navigated forward."
+    if action in ("refresh", "reload"):
+        _tap_vk(VK_F5, extended=False)
+        return "Refreshed page."
+    if action == "close_tab":
+        _send_ctrl_shortcut("w")
+        log_reversible_action("close_tab", "Closed current tab", "reopen_tab", "1")
+        return "Closed current tab."
+
+    # CDP fast-path for named switch/close when no specific non-CDP browser was requested
+    if action in ("switch_tab", "close_named_tab") and target and not preferred_browser:
+        cdp_tabs = _cdp_get_tabs()
+        if cdp_tabs:
+            scored = sorted(((_score_tab_match(target, {"title": t.get("title", ""), "url": t.get("url", "")}), t) for t in cdp_tabs), key=lambda x: -x[0])
+            if scored and scored[0][0] >= 0.60:
+                best = scored[0][1]
+                if action == "switch_tab" and _cdp_activate_tab(best["id"]):
+                    return f"CDP switched to tab '{best.get('title')}'."
+                if action == "close_named_tab" and _cdp_close_tab(best["id"]):
+                    log_reversible_action("close_named_tab", f"Closed '{best.get('title')}'", "reopen_tab", "1")
+                    return f"CDP closed tab '{best.get('title')}'."
+
+    tabs = _scan_browser_tabs_uia(b_title)
+    if not tabs and browser_entry:
+        tabs = [t for t in (browser_entry.get("tabs") or []) if t.get("cx") and t.get("cy")]
+    active_idx = next((t["index"] for t in tabs if t.get("is_active")), None)
+
+    if action == "close_prev_tab":
+        if tabs and active_idx is not None:
+            if active_idx == 0:
+                return "There is no previous tab to the left of the active tab."
+            prev_t = tabs[active_idx - 1]
+            _click_point(prev_t["cx"], prev_t["cy"], button=Button.middle, settle=0.18)
+            log_reversible_action("close_prev_tab", f"Closed '{prev_t['title']}'", "reopen_tab", "1")
+            return f"Closed previous tab '{prev_t['title']}'."
+        _send_ctrl_shortcut("tab", shift=True)
+        time.sleep(0.10)
+        _send_ctrl_shortcut("w")
+        log_reversible_action("close_prev_tab", "Closed previous tab", "reopen_tab", "1")
+        return "Closed previous tab."
+
+    if action == "close_next_tab":
+        if tabs and active_idx is not None:
+            if active_idx >= len(tabs) - 1:
+                return "There is no next tab to the right of the active tab."
+            next_t = tabs[active_idx + 1]
+            _click_point(next_t["cx"], next_t["cy"], button=Button.middle, settle=0.18)
+            log_reversible_action("close_next_tab", f"Closed '{next_t['title']}'", "reopen_tab", "1")
+            return f"Closed next tab '{next_t['title']}'."
+        _send_ctrl_shortcut("tab", shift=False)
+        time.sleep(0.10)
+        _send_ctrl_shortcut("w")
+        time.sleep(0.10)
+        _send_ctrl_shortcut("tab", shift=True)
+        log_reversible_action("close_next_tab", "Closed next tab", "reopen_tab", "1")
+        return "Closed next tab."
+
+    if action == "close_other_tabs":
+        if not tabs:
+            return "Could not read open tabs from browser tab bar."
+        if target:
+            scored = [(_score_tab_match(target, t), t) for t in tabs]
+            best_score = max((s for s, _ in scored), default=0.0)
+            if best_score < 0.55:
+                avail = ", ".join(t["title"][:28] for t in tabs[:6])
+                return f"Safety Abort: No open tab matched '{target}' (Open: {avail}). No tabs closed."
+            keep_ids = {t["index"] for s, t in scored if s >= max(0.75, best_score - 0.08)}
+            keep_names = [t["title"] for t in tabs if t["index"] in keep_ids]
+            to_close = sorted((t for t in tabs if t["index"] not in keep_ids), key=lambda t: -t["cx"])
+            for t in to_close:
+                _click_point(t["cx"], t["cy"], button=Button.middle, settle=0.18)
+            kept = next(t for t in tabs if t["index"] in keep_ids)
+            _click_point(kept["cx"], kept["cy"], button=Button.left, settle=0.15)
+            if to_close:
+                log_reversible_action("close_other_tabs", f"Closed {len(to_close)} tabs", "reopen_tab", str(len(to_close)))
+            return f"Closed {len(to_close)} tab(s); kept '{', '.join(keep_names)}'."
+        if active_idx is None:
+            return "Safety Abort: Could not verify which tab is currently active."
+        keep_t = tabs[active_idx]
+        to_close = sorted((t for t in tabs if t["index"] != active_idx), key=lambda t: -t["cx"])
+        for t in to_close:
+            _click_point(t["cx"], t["cy"], button=Button.middle, settle=0.18)
+        if to_close:
+            log_reversible_action("close_other_tabs", f"Closed {len(to_close)} other tabs", "reopen_tab", str(len(to_close)))
+        return f"Closed {len(to_close)} other tab(s); kept active tab '{keep_t['title']}'."
+
+    if action in ("close_named_tab", "switch_tab"):
+        if not tabs or not target:
+            return f"Could not locate tab '{target}'."
+        scored = sorted(((_score_tab_match(target, t), t) for t in tabs), key=lambda x: -x[0])
+        if scored[0][0] < 0.55:
+            return f"No open tab matched '{target}'."
+        best_t = scored[0][1]
+        if action == "close_named_tab":
+            _click_point(best_t["cx"], best_t["cy"], button=Button.middle, settle=0.18)
+            log_reversible_action("close_named_tab", f"Closed '{best_t['title']}'", "reopen_tab", "1")
+            return f"Closed tab '{best_t['title']}'."
+        _click_point(best_t["cx"], best_t["cy"], button=Button.left, settle=0.18)
+        return f"Switched to tab '{best_t['title']}'."
+
+    return f"ERROR: Unknown browser_tab_control action '{action}'."
+
+
+def _exec_youtube_search(args: dict, snapshot: dict | None = None) -> str:
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return "ERROR: Empty YouTube search query."
+    browser = str(args.get("browser") or "").strip().lower()
+    url = "https://www.youtube.com/results?" + urllib.parse.urlencode({"search_query": query})
+
+    cdp_hit = None if browser else _cdp_navigate_site("youtube", url)
+    if cdp_hit:
+        msg = f"CDP searched YouTube in existing '{cdp_hit}' tab for '{query}'."
+    else:
+        switched = _switch_to_site_tab("youtube", snapshot=snapshot, preferred_browser=browser)
+        if switched:
+            _navigate_in_current_tab(url)
+            msg = f"Searched YouTube in existing '{switched}' tab for '{query}'."
+        else:
+            launch_cmd = APP_LAUNCH_MAP.get(browser, APP_LAUNCH_MAP["brave"])
+            subprocess.Popen(f'start "" {launch_cmd} "{url}"', shell=True)
+            msg = f"Opened YouTube search for '{query}'."
+
+    update_memory_state(last_site="youtube")
+    pb = get_pushback_context()
+    return f"{msg} (Reminder: {pb})" if pb else msg
+
+
+def _exec_google_search(args: dict, snapshot: dict | None = None) -> str:
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return "ERROR: Empty Google search query."
+    browser = str(args.get("browser") or "").strip().lower()
+    url = "https://www.google.com/search?" + urllib.parse.urlencode({"q": query})
+    cdp_hit = None if browser else _cdp_navigate_site("google", url)
+    if cdp_hit:
+        return f"CDP searched Google in existing '{cdp_hit}' tab for '{query}'."
+    switched = _switch_to_site_tab("google", snapshot=snapshot, preferred_browser=browser)
+    if switched:
+        _navigate_in_current_tab(url)
+        return f"Searched Google in existing tab for '{query}'."
+    launch_cmd = APP_LAUNCH_MAP.get(browser, APP_LAUNCH_MAP["brave"])
+    subprocess.Popen(f'start "" {launch_cmd} "{url}"', shell=True)
+    return f"Opened Google search for '{query}'."
+
+
+def _send_gmail_smtp(to: str, subject: str, body: str) -> str | None:
+    """Zero-browser background Gmail send when GMAIL_USER + GMAIL_APP_PASSWORD are in .env."""
+    user = (os.getenv("GMAIL_USER") or "").strip()
+    app_pw = (os.getenv("GMAIL_APP_PASSWORD") or "").replace(" ", "").strip()
+    if not user or not app_pw:
+        return None
+    import smtplib
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg["From"] = user
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(body)
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=12) as srv:
+        srv.login(user, app_pw)
+        srv.send_message(msg)
+    return f"Sent email to {to} via Gmail SMTP (background)."
+
+
+def _exec_gmail_compose(args: dict) -> str:
+    to = str(args.get("to") or "").strip()
+    if not to:
+        return "ERROR: gmail_compose requires a recipient email ('to')."
+    subject = str(args.get("subject") or "")
+    body = str(args.get("body") or "")
+    auto_send = bool(args.get("auto_send", True))
+
+    if auto_send:
+        try:
+            smtp_res = _send_gmail_smtp(to, subject, body)
+            if smtp_res:
+                return smtp_res
+        except Exception as e:
+            return f"ERROR: Gmail SMTP failed ({e}). Check GMAIL_USER/GMAIL_APP_PASSWORD in .env."
+
+    url = "https://mail.google.com/mail/?" + urllib.parse.urlencode({"view": "cm", "fs": "1", "to": to, "su": subject, "body": body})
+    subprocess.Popen(f'start "" {APP_LAUNCH_MAP["brave"]} "{url}"', shell=True)
+    if not auto_send:
+        return f"Opened pre-filled Gmail draft to {to}."
+
+    from lane4_gui import wait_for_window_ready, run_lane4_task
+    wait_for_window_ready(title_substr="gmail", label_hint="send", timeout=12.0)
+
+    gmail_tab = next((t for t in _cdp_get_tabs() if "mail.google.com" in (t.get("url") or "").lower()), None)
+    if gmail_tab:
+        js = (
+            "(function(){const b=document.querySelector('[aria-label^=\"Send\"][role=\"button\"],[data-tooltip^=\"Send\"]');"
+            "if(b){b.click();return 'SENT';}return '';})();"
+        )
+        if _cdp_eval_js(js, tab_id=gmail_tab["id"]) == "SENT":
+            return f"Sent email to {to} via Gmail CDP (cursor-free)."
+
+    return run_lane4_task(f"Click the Send button to send the open email draft to {to}", max_steps=4)
+
+
+
+
+def fetch_live_web_snippets(query: str) -> str:
+    """Fetches live DuckDuckGo snippets silently (~0.4s) without opening a browser tab."""
+    q = (query or "").strip()
+    if not q:
+        return "ERROR: Empty web_search query."
+    try:
+        url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote_plus(q)}"
+        res = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}, timeout=3.5)
+        if res.status_code == 200:
+            snips = re.findall(r'class="result__snippet[^>]*>(.*?)</a>', res.text, flags=re.S)
+            clean = [re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", s)).strip() for s in snips[:4]]
+            clean = [c for c in clean if c]
+            if clean:
+                return " | ".join(clean)[:1100]
+    except Exception as e:
+        return f"ERROR: Silent web_search failed: {e}"
+    return "NOT_FOUND: No live web snippets returned."
+
+
+def _find_ecommerce_button_by_pixel_color(sw: int, sh: int, prefer_buy_now: bool = False) -> tuple[int, int, str] | None:
     try:
         import mss
         from PIL import Image
-        x1, y1, x2, y2 = bounds[:4]
-        crop_box = {
-            "left": max(0, x1 - 20),
-            "top": max(185, y1 - 220),
-            "width": max(20, min(sw - x1, (x2 - x1) + 40)),
-            "height": max(20, min(sh - max(185, y1 - 220), (y2 - y1) + 220)),
-        }
+        lx, ty, cw, ch = int(sw * 0.48), int(sh * 0.17), int(sw * 0.49), int(sh * 0.78)
         with mss.MSS() as sct:
-            sct_img = sct.grab(crop_box)
-            img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX").resize((16, 16))
-            pixels = list(img.getdata())
-
-        tr, tg, tb = COLOR_RGB_ANCHORS[target_color]
-        best_dist = 999.0
-        for r, g, b in pixels:
-            if target_color != "white" and r > 238 and g > 238 and b > 238:
-                continue
-            dist = ((r - tr) ** 2 + (g - tg) ** 2 + (b - tb) ** 2) ** 0.5
-            if dist < best_dist:
-                best_dist = dist
-        return -best_dist
+            shot = sct.grab({"left": lx, "top": ty, "width": cw, "height": ch})
+            img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        scale = 4
+        small = img.resize((max(1, img.width // scale), max(1, img.height // scale)))
+        px = small.load()
+        y_rows, o_rows = {}, {}
+        for y in range(small.height):
+            yxs, oxs = [], []
+            for x in range(small.width):
+                r, g, b = px[x, y]
+                if r > 225 and 185 <= g <= 232 and b < 65 and (r - b) > 170:
+                    yxs.append(x)
+                elif r > 230 and 100 <= g <= 180 and b < 55 and (r - g) > 55:
+                    oxs.append(x)
+            if len(yxs) >= 7 and (max(yxs) - min(yxs)) < 95:
+                y_rows[y] = (min(yxs), max(yxs))
+            if len(oxs) >= 7 and (max(oxs) - min(oxs)) < 95:
+                o_rows[y] = (min(oxs), max(oxs))
+        rows = o_rows if (prefer_buy_now and o_rows) else (y_rows or o_rows)
+        label = "Buy Now (Orange Button)" if rows is o_rows else "Add to Cart (Yellow Button)"
+        if not rows:
+            return None
+        ys = sorted(rows)
+        best, curr = [], [ys[0]]
+        for y in ys[1:]:
+            if y - curr[-1] <= 2:
+                curr.append(y)
+            else:
+                best = curr if len(curr) > len(best) else best
+                curr = [y]
+        best = curr if len(curr) > len(best) else best
+        if len(best) < 2:
+            return None
+        my = best[len(best) // 2]
+        x1, x2 = rows[my]
+        return lx + int(((x1 + x2) // 2) * scale), ty + int(my * scale), label
     except Exception:
-        return 0.0
-
-
-def _quick_find_dom_button(keywords: list[str], sw: int, sh: int) -> tuple[int, int, str] | None:
-    if not HAS_UIA:
         return None
-    t_start = time.perf_counter()
-    try:
-        with auto.UIAutomationInitializerInThread():
-            fg = auto.GetForegroundControl()
-            if not fg:
-                return None
-            queue = [(fg, 0)]
-            while queue:
-                if (time.perf_counter() - t_start) > 0.65:
-                    break
-                ctrl, depth = queue.pop(0)
-                if depth > 16:
-                    continue
-                try:
-                    c_type = ctrl.ControlTypeName
-                    c_name = " ".join((ctrl.Name or "").strip().split())
-                    c_low = c_name.lower()
-
-                    if c_type in {"ButtonControl", "HyperlinkControl", "GroupControl"} and c_low and not ctrl.IsOffscreen:
-                        if "items in shopping cart" not in c_low and "cart icon" not in c_low:
-                            if any(k in c_low for k in keywords):
-                                r = ctrl.BoundingRectangle
-                                if r.width() > 15 and r.height() > 15 and r.top > 160:
-                                    cx = int((r.left + r.right) / 2)
-                                    cy = int((r.top + r.bottom) / 2)
-                                    if 0 < cx < sw and 160 < cy < sh:
-                                        return cx, cy, c_name
-                    if depth < 16:
-                        for child in ctrl.GetChildren()[:35]:
-                            queue.append((child, depth + 1))
-                except Exception:
-                    continue
-    except Exception:
-        pass
-    return None
 
 
-def _hunt_add_to_cart(sw: int, sh: int, prefer_buy_now: bool = False, active_window: str = "") -> tuple[int, int, str] | None:
-    """
-    3-Layer E-Commerce Button Hunter:
-    1) Checks CDP DOM if port 9222 is active.
-    2) Scans screen pixels in 20ms for Amazon's Golden-Yellow (#FFD814) 'Add to Cart' or Orange 'Buy Now' button!
-    3) Scrolls down up to 4 times if the button is below the fold.
-    """
+def _exec_add_to_cart(args: dict, active_window: str = "") -> str:
+    prefer_buy = bool(args.get("buy_now", False))
+    if prefer_buy and not bool(args.get("_confirmed", False)):
+        return _save_confirmation({"skill": "add_to_cart", "args": {"buy_now": True, "_confirmed": True}}, "Clicking Buy Now can trigger checkout. Proceed?")
+
+    if _cdp_get_tabs():
+        sel = "'#buy-now-button'" if prefer_buy else "'#add-to-cart-button','input[name=\"submit.add-to-cart\"]','button[name=\"submit.add-to-cart\"]','button._2KpZ6l._2U9uOA._3v1-ww'"
+        js = f"(function(){{for(const s of [{sel}]){{const e=document.querySelector(s);if(e){{e.scrollIntoView({{block:'center'}});e.click();return 'CDP:'+(e.value||e.innerText||s);}}}}return '';}})();"
+        res = _cdp_eval_js(js, active_window)
+        if res and res.startswith("CDP:"):
+            log_reversible_action("add_to_cart", f"Clicked {res[4:]}", "browser_back", "")
+            return f"CDP clicked '{res[4:]}'."
+
+    sw, sh = get_screen_metrics()
     for _ in range(4):
-        # 1. Pixel-Cluster Scanner (Works even when Chrome reports 0 DOM elements!)
-        px_match = _find_ecommerce_button_by_pixel_color(sw, sh, prefer_buy_now=prefer_buy_now)
-        if px_match:
-            return px_match
-
-        # 2. UIA DOM Scanner
-        dom_match = _quick_find_dom_button(["add to cart", "add to bag", "buy now", "buy it now"], sw, sh)
-        if dom_match:
-            return dom_match
-
-        # 3. Scroll down 1 viewport row and let page settle
+        hit = _find_ecommerce_button_by_pixel_color(sw, sh, prefer_buy_now=prefer_buy)
+        if hit:
+            bx, by, lbl = hit
+            _click_point(bx, by, settle=0.5, smooth=True)
+            log_reversible_action("add_to_cart", f"Clicked {lbl}", "browser_back", "")
+            return f"Clicked '{lbl}' at ({bx}, {by})."
         _precision_trackpad_scroll("down", 4, sw, sh)
         time.sleep(0.35)
+    return "ERROR: Could not locate the Add to Cart button on screen."
+
+
+def _exec_read_screen_text(args: dict, active_window: str = "") -> str:
+    sw, sh = get_screen_metrics()
+    _click_point(int(sw * 0.35), int(sh * 0.45), settle=0.18, smooth=True)
+    _send_ctrl_shortcut("a")
+    time.sleep(0.20)
+    _send_ctrl_shortcut("c")
+    time.sleep(0.30)
+    mouse.click(Button.left, 1)
+    copied = _get_clipboard_text()
+    if not copied and HAS_UIA:
+        collected = []
+        deadline = time.perf_counter() + 1.1
+        try:
+            with auto.UIAutomationInitializerInThread():
+                fg = auto.GetForegroundControl()
+                q = [(fg, 0)] if fg else []
+                while q and len(" ".join(collected)) < 3500 and time.perf_counter() < deadline:
+                    ctrl, d = q.pop(0)
+                    if d > 12:
+                        continue
+                    try:
+                        if ctrl.ControlTypeName in ("TextControl", "DocumentControl", "EditControl"):
+                            txt = (ctrl.Name or "").strip()
+                            if len(txt) > 20 and txt not in collected:
+                                collected.append(txt)
+                        for ch in ctrl.GetChildren()[:25]:
+                            q.append((ch, d + 1))
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        copied = " ".join(" ".join(collected).split())
+
+    lines = [" ".join(ln.split()) for ln in copied.splitlines() if ln.strip()]
+    clean = "\n".join(lines)
+    if not clean:
+        return "ERROR: Screen text extraction failed or page is empty."
+    append_workspace(active_window or "Active Window", clean)
+    if bool(args.get("pin_only", False)):
+        return f"Pinned {len(clean)} characters from '{active_window or 'screen'}' to workspace."
+    return f"[SYSTEM_SCREEN_DATA] {clean[:3500]}"
+
+
+def _pycaw_volume(percent: int | None = None, mute_state: bool | None = None) -> str | None:
+    com_inited = False
+    try:
+        try:
+            import comtypes
+            comtypes.CoInitialize()
+            com_inited = True
+        except Exception:
+            pass
+        from pycaw.pycaw import AudioUtilities
+        dev = AudioUtilities.GetSpeakers()
+        if percent is not None:
+            lvl = max(0, min(100, int(percent)))
+            if hasattr(dev, "volume_percent"):
+                dev.volume_percent = lvl
+            else:
+                dev.EndpointVolume.SetMasterVolumeLevelScalar(lvl / 100.0, None)
+            return f"Set volume to {lvl}%."
+        if mute_state is not None:
+            dev.EndpointVolume.SetMute(1 if mute_state else 0, None)
+            return f"Master audio {'muted' if mute_state else 'unmuted'}."
+    except ImportError:
+        return None
+    except Exception as e:
+        return f"ERROR: pycaw error: {e}"
+    finally:
+        if com_inited:
+            try:
+                import comtypes
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
     return None
 
 
-def _normalize_skill_aliases(skill: str, args: dict) -> tuple[str, dict]:
-    s = skill.strip().lower().replace("-", "_").replace(" ", "_")
-    a = dict(args)
-
-    if s in ["add_to_cart", "add_to_bag", "buy_now"]:
-        return "add_to_cart", a
-    if s in ["status_report", "system_health", "hardware_status", "battery_status"]:
-        return "system_status", a
-    if s in ["morning_briefing", "briefing", "get_briefing"]:
-        return "daily_briefing", a
-    if s in ["undo", "undo_that", "reverse_action"]:
-        return "undo_action", a
-    if s in ["add_exam", "add_syllabus", "add_project", "update_tracker", "query_tracker", "tracker"]:
-        return "manage_tracker", a
-    if s in ["close_other_tabs", "clear_other_tabs", "delete_other_tabs", "close_duplicate_tabs", "keep_only_current_tab"]:
-        a["action"] = "close_other_tabs"
-        return "browser_nav", a
-    if s in ["close_tab", "delete_tab", "clear_tab", "close_current_tab", "close_browser_tab"]:
-        a["action"] = "close_tab"
-        return "browser_nav", a
-    if s in ["switch_tab", "next_tab", "change_tab", "select_tab", "focus_tab"]:
-        a["action"] = "switch_tab"
-        return "browser_nav", a
-    if s in ["prev_tab", "previous_tab"]:
-        a["action"] = "prev_tab"
-        return "browser_nav", a
-    if s in ["new_tab", "open_tab"]:
-        a["action"] = "new_tab"
-        return "browser_nav", a
-    if s in ["go_back", "back", "navigate_back"]:
-        a["action"] = "back"
-        return "browser_nav", a
-    if s in ["go_forward", "forward", "navigate_forward"]:
-        a["action"] = "forward"
-        return "browser_nav", a
-    if s in ["refresh", "reload", "refresh_page", "reload_page"]:
-        a["action"] = "refresh"
-        return "browser_nav", a
-    if s in ["scroll_down", "scrool_down", "scroll"]:
-        a.setdefault("direction", "down")
-        return "scroll_page", a
-    if s in ["scroll_up", "scrool_up"]:
-        a["direction"] = "up"
-        return "scroll_page", a
-    if s in ["click", "tap", "press", "select", "choose"]:
-        return "click_element", a
-    if s in ["type", "input", "enter_text", "fill"]:
-        if a.get("target") or a.get("x"):
-            return "fill_input", a
-        return "type_text", a
-    return s, a
+def _exec_audio_control(args: dict) -> str:
+    action = str(args.get("action", "")).strip().lower()
+    value = args.get("value")
+    if action == "volume_up":
+        steps = max(1, min(20, int(value) // 2)) if isinstance(value, (int, float)) else 4
+        for _ in range(steps):
+            _tap_vk(VK_VOLUME_UP)
+        return f"Increased volume by ~{steps * 2}%."
+    if action == "volume_down":
+        steps = max(1, min(20, int(value) // 2)) if isinstance(value, (int, float)) else 4
+        for _ in range(steps):
+            _tap_vk(VK_VOLUME_DOWN)
+        return f"Decreased volume by ~{steps * 2}%."
+    if action == "set_volume":
+        if value is None:
+            return "ERROR: set_volume requires a percentage (0-100)."
+        res = _pycaw_volume(percent=int(value))
+        return res if res is not None else "ERROR: Exact volume requires pycaw."
+    if action == "mute":
+        return _pycaw_volume(mute_state=True) or (_tap_vk(VK_VOLUME_MUTE) or "Toggled mute.")
+    if action == "unmute":
+        return _pycaw_volume(mute_state=False) or (_tap_vk(VK_VOLUME_MUTE) or "Toggled unmute.")
+    if action == "next_track":
+        _tap_vk(VK_MEDIA_NEXT_TRACK)
+        return "Next media track."
+    if action == "prev_track":
+        _tap_vk(VK_MEDIA_PREV_TRACK)
+        return "Previous media track."
+    if action == "play_pause":
+        _tap_vk(VK_MEDIA_PLAY_PAUSE)
+        return "Toggled media playback."
+    return f"ERROR: Unknown audio_control action '{action}'."
 
 
-def execute_skill(skill_payload: dict, active_window: str, ui_elements: list[dict]) -> str:
+def _exec_display_control(args: dict) -> str:
+    action = str(args.get("action", "")).strip().lower()
+    value = args.get("value")
+    if action in ("dark_mode", "light_mode"):
+        val = 0 if action == "dark_mode" else 1
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "AppsUseLightTheme", 0, winreg.REG_DWORD, val)
+            winreg.SetValueEx(key, "SystemUsesLightTheme", 0, winreg.REG_DWORD, val)
+        ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "ImmersiveColorSet", 0x0002, 1000, None)
+        return f"Switched Windows theme to {'Dark' if val == 0 else 'Light'} Mode."
+    if action in ("brightness_up", "brightness_down", "set_brightness"):
+        try:
+            import screen_brightness_control as sbc
+            if action == "set_brightness" and value is not None:
+                lvl = max(0, min(100, int(value)))
+                sbc.set_brightness(lvl)
+                return f"Set screen brightness to {lvl}%."
+            curr_l = sbc.get_brightness()
+            curr = curr_l[0] if isinstance(curr_l, list) and curr_l else 50
+            delta = int(value) if isinstance(value, (int, float)) else 15
+            new_lvl = max(5, min(100, curr + delta if action == "brightness_up" else curr - delta))
+            sbc.set_brightness(new_lvl)
+            return f"Adjusted brightness from {curr}% to {new_lvl}%."
+        except Exception as e:
+            return f"ERROR: Brightness control failed: {e}"
+    return f"ERROR: Unknown display_control action '{action}'."
+
+
+def _exec_radio_control(args: dict, snapshot: dict | None = None) -> str:
+    rk = {"bluetooth": "Bluetooth", "wifi": "WiFi", "wi-fi": "WiFi"}.get(str(args.get("radio", "")).strip().lower())
+    rs = {"on": "On", "off": "Off"}.get(str(args.get("state", "")).strip().lower())
+    if not rk or not rs:
+        return f"ERROR: Invalid radio_control args: {args}"
+    curr = ((snapshot or {}).get("radios") or {}).get("bluetooth" if rk == "Bluetooth" else "wifi", "Unknown")
+    if curr.lower() == rs.lower():
+        return f"{rk} is already {curr}."
+
+    ps_script = f"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+}})[0]
+Function Await($WinRtTask, $ResultType) {{
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}}
+[Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioState,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+$access = Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus])
+if ($access -ne 'Allowed') {{ Write-Output "ACCESS_DENIED:$access"; exit 1 }}
+$radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
+$target = $radios | Where-Object {{ $_.Kind -eq '{rk}' }} | Select-Object -First 1
+if (-not $target) {{ Write-Output "NO_RADIO_FOUND:{rk}"; exit 1 }}
+$res = Await ($target.SetStateAsync('{rs}')) ([Windows.Devices.Radios.RadioAccessStatus])
+if ($res -ne 'Allowed') {{ Write-Output "SET_DENIED:$res"; exit 1 }}
+Start-Sleep -Milliseconds 300
+Write-Output "OK:{rk}:$($target.State.ToString())"
+"""
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
     try:
-        raw_skill = str(skill_payload.get("skill", "")).strip().lower()
-        raw_args = skill_payload.get("args") or {}
-        if not isinstance(raw_args, dict):
-            raw_args = {}
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+            capture_output=True, text=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = (proc.stdout or "").strip()
+        if out.startswith("OK:"):
+            return f"{rk} radio is now {out.split(':')[-1]}."
+        return f"ERROR: Radio toggle failed ({out or (proc.stderr or '').strip()[:120]})."
+    except Exception as e:
+        return f"ERROR: Radio toggle failed: {e}"
 
-        skill, args = _normalize_skill_aliases(raw_skill, raw_args)
-        for k_clean in ["app_name", "query", "text", "target", "tab", "url"]:
-            if k_clean in args and isinstance(args[k_clean], str):
-                args[k_clean] = args[k_clean].strip(" .?!,;:")
 
+def _exec_system_settings(args: dict) -> str:
+    target = str(args.get("target", "settings")).strip().lower().replace(" ", "_")
+    entry = SYSTEM_URI_MAP.get(target)
+    if not entry:
+        return f"ERROR: Unknown system_settings target '{target}'."
+    kind, val = entry
+    if kind == "uri":
+        os.startfile(val)
+    else:
+        subprocess.Popen(f'start "" {val}', shell=True)
+    return f"Opened '{target}' ({val})."
+
+
+def _exec_power_and_utility(args: dict, full_payload: dict) -> str:
+    action = str(args.get("action", "")).strip().lower()
+    confirmed = bool(args.get("_confirmed", False))
+
+    if action == "lock":
+        ctypes.windll.user32.LockWorkStation()
+        return "Workstation locked."
+    if action == "screen_off":
+        ctypes.windll.user32.SendMessageW(0xFFFF, 0x0112, 0xF170, 2)
+        return "Display powered off."
+    if action == "screenshot":
+        os.startfile("ms-screenclip:")
+        return "Opened Windows Snipping Tool."
+    if action == "save_screenshot":
+        _send_key_combo(VK_SNAPSHOT, win=True, extended=True)
+        return "Saved full screenshot."
+    if action == "clipboard_history":
+        _send_key_combo(ord("V"), win=True)
+        return "Opened Clipboard History."
+    if action == "quick_settings":
+        _send_key_combo(ord("A"), win=True)
+        return "Opened Quick Settings."
+
+    if action in ("sleep", "restart", "shutdown"):
+        if not confirmed:
+            return _save_confirmation(full_payload, f"Destructive action '{action}' requires confirmation.")
+        if action == "sleep":
+            ctypes.windll.powrprof.SetSuspendState(0, 1, 0)
+            return "Putting laptop to sleep."
+        subprocess.Popen("shutdown /r /t 2" if action == "restart" else "shutdown /s /t 2", shell=True)
+        return f"{'Restarting' if action == 'restart' else 'Shutting down'} laptop in 2 seconds."
+
+    ctrl_map = {
+        "copy": ("C", "Copied (Ctrl+C)."), "paste": ("V", "Pasted (Ctrl+V)."),
+        "cut": ("X", "Cut (Ctrl+X)."), "select_all": ("A", "Selected all (Ctrl+A)."),
+        "save": ("S", "Saved (Ctrl+S)."), "find": ("F", "Opened Find (Ctrl+F)."),
+        "undo_typing": ("Z", "Undo (Ctrl+Z)."), "redo_typing": ("Y", "Redo (Ctrl+Y)."),
+    }
+    if action in ctrl_map:
+        ch, msg = ctrl_map[action]
+        _send_ctrl_shortcut(ch)
+        return msg
+    return f"ERROR: Unknown power_and_utility action '{action}'."
+
+
+# =====================================================================
+# 5. UNIFIED DISPATCHER (COMPATIBLE WITH OLD & NEW CALLERS)
+# =====================================================================
+def execute_skill(skill_payload: dict, snapshot: dict | str | None = None, ui_elements: list[dict] | None = None) -> str:
+    """Executes any JARVIS skill. Accepts either snapshot dict or legacy (active_window, ui_elements)."""
+    active_window = ""
+    if isinstance(snapshot, str):
+        active_window = snapshot
+        snapshot = None
+    elif isinstance(snapshot, dict):
+        active_window = str((snapshot.get("active_window") or {}).get("title") or "")
+
+    try:
+        skill = str(skill_payload.get("skill", "")).strip().lower().replace("-", "_").replace(" ", "_")
+        args = skill_payload.get("args") or {}
+        if not isinstance(args, dict):
+            args = {}
+
+        # Confirmation gate
         if skill == "confirm_action":
-            pending = pop_pending_confirmation()
+            pending = _pop_confirmation()
             if not pending:
-                return "Jarvis says: There is no pending action awaiting confirmation, sir."
-            pending["args"]["_confirmed"] = True
-            return execute_skill(pending, active_window, ui_elements)
-
+                return "No pending action to confirm."
+            pending.setdefault("args", {})["_confirmed"] = True
+            return execute_skill(pending, snapshot=snapshot)
         if skill == "cancel_action":
-            pop_pending_confirmation()
-            return "Jarvis says: Pending action aborted, sir."
+            _pop_confirmation()
+            return "Pending action cancelled."
 
-        if skill == "system_status":
-            return get_system_status_report()
+        # File tools (file_ops_test.py)
+        if skill == "search_filesystem":
+            return search_filesystem(str(args.get("query", "")), item_type=str(args.get("item_type", "any")), folder_hint=str(args.get("folder_hint", "")))
+        if skill == "search_file_content":
+            return search_file_content(str(args.get("query", "")), folder_hint=str(args.get("folder_hint", "")))
+        if skill == "read_file":
+            return read_file(str(args.get("file_path", "")), start_char=int(args.get("start_char", 0) or 0))
+        if skill == "write_file":
+            return write_file(str(args.get("file_path", "")), str(args.get("content", "")), mode=str(args.get("mode", "create")), overwrite=bool(args.get("overwrite", False)))
+        if skill == "list_folder":
+            return list_folder(str(args.get("folder_path", "")))
+        if skill == "open_folder":
+            return open_folder(str(args.get("folder_path", "")))
+        if skill == "create_folder":
+            return create_folder(str(args.get("folder_path", "")))
+        if skill == "copy_item":
+            return copy_item(str(args.get("source_path", "")), str(args.get("dest_folder", "")), overwrite=bool(args.get("overwrite", False)))
+        if skill == "move_item":
+            return move_item(str(args.get("source_path", "")), str(args.get("dest_folder", "")), overwrite=bool(args.get("overwrite", False)))
+        if skill == "trash_item":
+            tgt = str(args.get("target_path", ""))
+            if not bool(args.get("confirmed", False)):
+                return _save_confirmation({"skill": "trash_item", "args": {"target_path": tgt, "confirmed": True}}, f"Moving '{tgt}' to the Windows Recycle Bin requires confirmation.")
+            return trash_item(tgt)
+        if skill == "check_disk_space":
+            return check_disk_space()
 
-        if skill == "daily_briefing":
-            return get_daily_briefing()
-
-        if skill == "manage_tracker":
-            return manage_sqlite_tracker(args)
-
-        if skill == "undo_action":
+        # Core OS & Browser tools
+        if skill in ("app_control", "launch_app", "close_app", "open_website"):
+            mapped = dict(args)
+            if skill == "launch_app":
+                mapped["action"] = "open"
+            elif skill == "close_app":
+                mapped["action"] = "close"
+            elif skill == "open_website":
+                mapped["action"] = "open_site"
+            return _exec_app_control(mapped, snapshot=snapshot)
+        if skill == "run_terminal_command":
+            return _exec_run_terminal_command(args, skill_payload)
+        if skill in ("browser_tab_control", "browser_nav"):
+            return _exec_browser_tab_control(args, snapshot=snapshot)
+        if skill == "window_layout":
+            return _exec_window_layout(args, snapshot=snapshot)
+        if skill == "audio_control":
+            return _exec_audio_control(args)
+        if skill == "display_control":
+            return _exec_display_control(args)
+        if skill == "radio_control":
+            return _exec_radio_control(args, snapshot=snapshot)
+        if skill == "system_settings":
+            return _exec_system_settings(args)
+        if skill == "power_and_utility":
+            return _exec_power_and_utility(args, skill_payload)
+        if skill in ("undo_action", "undo"):
             return undo_last_action()
 
-        sw, sh = get_screen_metrics()
-        active_lower = (active_window or "").lower()
-        in_browser = any(b in active_lower for b in [
-            "brave", "edge", "chrome", "firefox", "mozilla",
-            "youtube", "amazon", "flipkart", "myntra", "wikipedia", "google"
-        ])
-
-        indexed_elements = []
-        idx_counter = 1
-        for el in (ui_elements or []):
-            if el.get("id") == "ACTIVE_WINDOW":
-                continue
-            bounds = el.get("bounds") or [0, 0, sw, sh]
-            zone, cx, cy = compute_spatial_zone(bounds, sw, sh)
-            indexed_elements.append({
-                "index": idx_counter,
-                "id": str(el.get("id", "")),
-                "text": str(el.get("text", "")).strip(),
-                "bounds": bounds,
-                "zone": zone,
-                "cx": cx,
-                "cy": cy,
-                "is_active": bool(el.get("is_active", False)),
-            })
-            idx_counter += 1
-
-        # Dedicated 0.0s Add-to-Cart / Buy-Now Skill
-        if skill == "add_to_cart":
-            prefer_buy = bool(args.get("buy_now", False))
-            cdp_res = _cdp_smart_click(prefer_buy, active_window)
-            if cdp_res:
-                return cdp_res
-            btn = _hunt_add_to_cart(sw, sh, prefer_buy_now=prefer_buy, active_window=active_window)
-            if btn:
-                bx, by, bname = btn
-                _human_click(bx, by, settle=0.6)
-                log_reversible_action("add_to_cart", f"Clicked {bname}", "browser_back", "")
-                return f"Locked onto '{bname}' at ({bx}, {by}) and clicked it."
-            return "Could not locate the Add to Cart button on this page."
-
+        # Web, E-commerce, Screen & Tracker tools
+        if skill == "web_search":
+            return fetch_live_web_snippets(str(args.get("query", "")))
         if skill == "youtube_search":
-            query = str(args.get("query", "")).strip()
-            browser = str(args.get("browser", "")).strip().lower()
-            encoded = urllib.parse.quote_plus(query)
-            url = f"https://www.youtube.com/results?search_query={encoded}"
-
-            for ct in _cdp_get_tabs():
-                if "youtube.com" in (ct.get("url") or "").lower():
-                    _cdp_activate_tab(ct["id"])
-                    active_lower = "youtube"
-                    in_browser = True
-                    break
-
-            if in_browser and "youtube" not in active_lower:
-                yt_tab = _find_open_browser_tab("youtube", indexed_elements, sw, active_window)
-                if yt_tab:
-                    _human_click(yt_tab["cx"], yt_tab["cy"], settle=0.3)
-                    active_lower = "youtube"
-
-            if "youtube" not in active_lower and not browser:
-                win_match = find_os_window_by_keyword("youtube")
-                if win_match:
-                    focus_os_window(win_match[0])
-                    active_lower = win_match[1].lower()
-                    in_browser = True
-
-            use_bar = in_browser and ("youtube" in active_lower) and not browser
-            _open_url(url, browser=browser, active_window=active_window, use_address_bar=use_bar)
-            update_memory_state(last_site="youtube")
-            return f"Searched YouTube for '{query}'."
-
-        elif skill == "open_website":
-            url = str(args.get("url", "https://www.google.com")).strip()
-            if not url.startswith("http"):
-                url = "https://" + url
-            browser = str(args.get("browser", "")).strip().lower()
-            site_kw = re.sub(r"^https?://(?:www\.)?", "", url).split(".")[0].split("/")[0].lower()
-
-            if not browser:
-                for ct in _cdp_get_tabs():
-                    if site_kw and (site_kw in (ct.get("url") or "").lower() or site_kw in (ct.get("title") or "").lower()):
-                        if _cdp_activate_tab(ct["id"]):
-                            update_memory_state(last_site=site_kw)
-                            return f"CDP switched directly to open tab '{ct.get('title')}'."
-
-            if in_browser and not browser:
-                existing_tab = _find_open_browser_tab(site_kw, indexed_elements, sw, active_window)
-                if existing_tab:
-                    _human_click(existing_tab["cx"], existing_tab["cy"], settle=0.35)
-                    update_memory_state(last_site=site_kw)
-                    return f"Switched directly to your open '{existing_tab['text']}' tab."
-
-            if not browser and site_kw:
-                win_match = find_os_window_by_keyword(site_kw)
-                if win_match:
-                    focus_os_window(win_match[0])
-                    update_memory_state(last_site=site_kw)
-                    return f"Switched back to your open '{win_match[1]}' window."
-
-            _open_url(url, browser=browser, active_window=active_window, use_address_bar=False)
-            update_memory_state(last_site=site_kw)
-            return f"Opened {url} in {_resolve_sticky_browser(browser, active_window)}."
-
-        elif skill == "launch_app":
-            raw_app = str(args.get("app_name", "")).strip(" .?!,;:").lower()
-            # Strip any leftover conversational filler ("brave for me instead" -> "brave")
-            raw_app = re.sub(
-                r"\s+(?:for\s+me|for\s+men|instead|please|right\s+now|now|sir|browser|app|application).*$",
-                "",
-                raw_app,
-                flags=re.I,
-            ).strip()
-
-            # Match known canonical app names even if extra words were attached
-            app = raw_app
-            for known_key in FAST_APP_LAUNCH_MAP:
-                if re.search(rf"\b{re.escape(known_key)}\b", raw_app):
-                    app = known_key
-                    break
-
-            if app in ["brave", "brave browser", "edge", "microsoft edge", "chrome", "google chrome", "firefox", "notepad", "code", "vscode"]:
-                win_kw = app.split()[0]
-                win_match = find_os_window_by_keyword(win_kw)
-                if win_match:
-                    focus_os_window(win_match[0])
-                    if win_kw in BROWSER_EXE_MAP:
-                        update_memory_state(last_browser=BROWSER_EXE_MAP[win_kw])
-                    return f"Switched to your open '{win_match[1]}' window."
-
-            if app in FAST_APP_LAUNCH_MAP:
-                exe_cmd = FAST_APP_LAUNCH_MAP[app]
-                subprocess.Popen(f'start "" {exe_cmd}', shell=True)
-                if app in BROWSER_EXE_MAP:
-                    update_memory_state(last_browser=BROWSER_EXE_MAP[app])
-                time.sleep(0.4)
-                return f"Instantly launched '{app}'."
-
-            # SAFETY GUARD: Never type multi-word sentences into Windows Start Menu (which opens Edge Bing search!)
-            if len(app.split()) > 2 or any(w in app for w in ["for", "instead", "please", "open", "search"]):
-                return f"Jarvis says: I wasn't sure which application '{raw_app}' refers to, sir."
-
-            kb.press(Key.cmd)
-            kb.release(Key.cmd)
-            time.sleep(0.25)
-            _paste_text(app, press_enter=True, clear_first=False)
-            return f"Launched application '{app}'."
-
-        elif skill == "close_app":
-            app = str(args.get("app_name", "")).strip().lower()
-            exe_list = FAST_APP_CLOSE_MAP.get(app, [f"{app}.exe"])
-            for exe_name in exe_list:
-                subprocess.run(f'taskkill /IM "{exe_name}" /F >nul 2>&1', shell=True)
-            log_reversible_action("close_app", f"Closed {app}", "relaunch_app", FAST_APP_LAUNCH_MAP.get(app, app))
-            return f"Instantly closed '{app}'."
-
-        elif skill == "fill_input":
-            target = str(args.get("target", "search")).strip().lower()
-            text = str(args.get("text") or args.get("query") or "").strip()
-            is_form_field = any(f in target for f in ["name", "email", "phone", "mobile", "password", "otp", "address", "pin", "city"])
-            default_enter = False if is_form_field else True
-            press_enter = bool(args.get("press_enter", default_enter))
-            vision_x = args.get("x") if args.get("_vision_verified") else None
-            vision_y = args.get("y") if args.get("_vision_verified") else None
-
-            if not text:
-                return "fill_input error: No text provided to type."
-
-            if vision_x is not None and vision_y is not None:
-                vx, vy = int(vision_x), int(vision_y)
-                if 10 < vx < sw and 70 < vy < sh:
-                    _human_click(vx, vy, settle=0.10)
-                    _paste_text(text, press_enter=press_enter, clear_first=True)
-                    return f"Glided to input '{target}' at ({vx}, {vy}) and entered '{text}'."
-
-            chosen = None
-            edit_candidates = [
-                e for e in indexed_elements
-                if e["id"].lower() in ["edit", "combobox"]
-                and "address and search bar" not in e["text"].lower()
-                and e["cy"] > 80
-            ]
-            target_tokens = [tok for tok in re.split(r"\W+", target) if len(tok) >= 2]
-            for e in edit_candidates:
-                el_low = e["text"].lower()
-                if (target and target in el_low) or any(tok in el_low for tok in target_tokens):
-                    chosen = e
-                    break
-            if not chosen and edit_candidates and not is_form_field:
-                chosen = edit_candidates[0]
-
-            if chosen:
-                _human_click(chosen["cx"], chosen["cy"], settle=0.10)
-                _paste_text(text, press_enter=press_enter, clear_first=True)
-                return f"Entered '{text}' into #{chosen['index']} '{chosen['text']}' at ({chosen['cx']}, {chosen['cy']})."
-
-            mem_site = str(load_memory().get("last_active_site", "")).lower()
-            if not is_form_field:
-                if "amazon" in active_lower or mem_site == "amazon":
-                    url = f"https://www.amazon.in/s?k={urllib.parse.quote_plus(text)}"
-                    _open_url(url, active_window=active_window, use_address_bar=True)
-                    return f"Searched Amazon in current tab for '{text}'."
-                elif "youtube" in active_lower or mem_site == "youtube":
-                    url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(text)}"
-                    _open_url(url, active_window=active_window, use_address_bar=True)
-                    return f"Searched YouTube in current tab for '{text}'."
-                elif "flipkart" in active_lower or mem_site == "flipkart":
-                    url = f"https://www.flipkart.com/search?q={urllib.parse.quote_plus(text)}"
-                    _open_url(url, active_window=active_window, use_address_bar=True)
-                    return f"Searched Flipkart in current tab for '{text}'."
-
-            return f"Could not find input box '{target}' on screen."
-
-        elif skill == "scroll_page":
+            return _exec_youtube_search(args, snapshot=snapshot)
+        if skill == "google_search":
+            return _exec_google_search(args, snapshot=snapshot)
+        if skill == "gmail_compose":
+            return _exec_gmail_compose(args)
+        if skill == "scroll_page":
             direction = str(args.get("direction", "down")).strip().lower()
-            amount = max(1, min(12, int(args.get("amount", 4))))
-
-            if direction in ["top", "home"]:
+            if direction in ("top", "home"):
                 kb.press(Key.home)
                 kb.release(Key.home)
-                return "Glided to the top of the page."
-            elif direction in ["bottom", "end"]:
+                return "Scrolled to top."
+            if direction in ("bottom", "end"):
                 kb.press(Key.end)
                 kb.release(Key.end)
-                return "Glided to the bottom of the page."
-
-            _precision_trackpad_scroll(direction, amount, sw, sh)
-            return f"Smoothly glided {direction} (trackpad precision, amount={amount})."
-
-        elif skill == "click_element":
-            raw_target = str(args.get("target", "")).strip()
-            explicit_pos = str(args.get("position", "")).strip().lower()
-            arg_idx = args.get("index")
-            # CRITICAL FIX: Only trust (x, y) if verified by Optic Nerve (never trust LLM-hallucinated coordinates!)
-            vision_x = args.get("x") if args.get("_vision_verified") else None
-            vision_y = args.get("y") if args.get("_vision_verified") else None
-            raw_low = raw_target.lower()
-
-            is_irreversible_buy = any(p in raw_low for p in ["place your order", "pay now", "complete purchase", "delete account"])
-            if is_irreversible_buy and not args.get("_confirmed"):
-                return save_pending_confirmation(skill_payload, f"You asked to click '{raw_target}', which is an irreversible action. Shall I proceed, sir?")
-
-            is_add_to_cart = any(p in raw_low for p in ["add to cart", "add to bag", "buy now", "cart"]) and "cart icon" not in raw_low
-            is_header_request = any(p in raw_low for p in ["home", "logo", "sign in", "login", "account", "orders", "returns", "cart icon", "tab"])
-            min_valid_y = 10 if is_header_request else 190
-
-            # 1. If this is an Add to Cart or Buy Now request, use the 3-Layer Cart Hunter immediately!
-            if is_add_to_cart:
-                cdp_res = _cdp_smart_click("buy now" in raw_low, active_window)
-                if cdp_res:
-                    return cdp_res
-                btn = _hunt_add_to_cart(sw, sh, prefer_buy_now=("buy now" in raw_low), active_window=active_window)
-                if btn:
-                    bx, by, bname = btn
-                    _human_click(bx, by, settle=0.6)
-                    log_reversible_action("click_element", f"Clicked {bname}", "browser_back", "")
-                    return f"Locked onto '{bname}' at ({bx}, {by}) and clicked it."
-
-            # 2. Verified Optic Nerve Coordinates
-            if vision_x is not None and vision_y is not None:
-                vx, vy = int(vision_x), int(vision_y)
-                if 5 < vx < sw and min_valid_y <= vy < sh:
-                    _human_click(vx, vy, settle=0.5)
-                    log_reversible_action("click_element", f"Clicked {raw_target}", "browser_back", "")
-                    return f"Optic Nerve glided and clicked '{raw_target}' at ({vx}, {vy})."
-
-            clean_target, pos, parsed_idx, color_name = clean_click_target_and_position(raw_target, explicit_pos)
-            target_idx = int(arg_idx) if (arg_idx is not None and str(arg_idx).isdigit()) else parsed_idx
-
-            if target_idx is not None:
-                for e in indexed_elements:
-                    if e["index"] == target_idx and e["cy"] >= min_valid_y:
-                        _human_click(e["cx"], e["cy"], settle=0.5)
-                        log_reversible_action("click_element", f"Clicked {e['text']}", "browser_back", "")
-                        return f"Glided and clicked #{e['index']} [{e['zone']}] '{e['text']}' at ({e['cx']}, {e['cy']})."
-
-            candidates = []
-            t_low = clean_target.lower()
-            stop_words = {"video", "videos", "thumbnail", "picture", "photo", "image", "item", "product", "clothes"}
-            target_tokens = [tok for tok in re.split(r"\W+", t_low) if len(tok) >= 2 and tok not in stop_words]
-
-            for e in indexed_elements:
-                el_low = e["text"].lower()
-                if not el_low or "address and search bar" in el_low:
-                    continue
-                if e["cy"] < min_valid_y:
-                    continue
-                if not is_header_request and el_low in ["amazon.in", "amazon", "youtube", "youtube home", "skip to main content"]:
-                    continue
-
-                if t_low and t_low in el_low:
-                    candidates.append((100, e))
-                elif target_tokens:
-                    overlap = sum(1 for tok in target_tokens if tok in el_low)
-                    if overlap > 0:
-                        score = int((overlap / len(target_tokens)) * 85)
-                        candidates.append((score, e))
-
-            if not candidates and not target_tokens and (pos or color_name):
-                candidates = [
-                    (50, e) for e in indexed_elements
-                    if e["id"].lower() in ["hyperlink", "button"] and e["cy"] >= 200
-                ]
-
-            if not candidates:
-                return f"Element '{raw_target}' not found in content area."
-
-            max_score = max(score for score, _ in candidates)
-            best_pool = [e for score, e in candidates if score >= max_score - 15]
-
-            if pos:
-                if "left" in pos:
-                    best_pool.sort(key=lambda e: e["cx"])
-                    best_pool = best_pool[:max(1, (len(best_pool) + 1) // 2)]
-                elif "right" in pos:
-                    best_pool.sort(key=lambda e: -e["cx"])
-                    best_pool = best_pool[:max(1, (len(best_pool) + 1) // 2)]
-                elif "top" in pos:
-                    best_pool.sort(key=lambda e: e["cy"])
-                    best_pool = best_pool[:max(1, (len(best_pool) + 1) // 2)]
-                elif "bottom" in pos:
-                    best_pool.sort(key=lambda e: -e["cy"])
-                    best_pool = best_pool[:max(1, (len(best_pool) + 1) // 2)]
-
-            if color_name:
-                best_pool.sort(key=lambda e: _score_element_color(e["bounds"], color_name, sw, sh), reverse=True)
-
-            chosen = best_pool[0]
-            _human_click(chosen["cx"], chosen["cy"], settle=0.5)
-            log_reversible_action("click_element", f"Clicked {chosen['text']}", "browser_back", "")
-            return f"Glided and clicked #{chosen['index']} [{chosen['zone']}] '{chosen['text']}' at ({chosen['cx']}, {chosen['cy']})."
-
-        elif skill == "google_search":
-            query = str(args.get("query", "")).strip()
-            browser = str(args.get("browser", "")).strip().lower()
-            encoded = urllib.parse.quote_plus(query)
-            url = f"https://www.google.com/search?q={encoded}"
-            use_bar = in_browser and ("google" in active_lower) and not browser
-            _open_url(url, browser=browser, active_window=active_window, use_address_bar=use_bar)
-            return f"Searched Google for '{query}'."
-
-        elif skill == "type_text":
-            text = str(args.get("text", ""))
-            press_enter = bool(args.get("press_enter", False))
-            clear_first = bool(args.get("clear_first", False))
-            _paste_text(text, press_enter=press_enter, clear_first=clear_first)
-            return f"Typed '{text}'."
-
-        elif skill == "browser_nav":
-            action = str(args.get("action", "back")).strip().lower()
-            target_tab = str(args.get("target") or args.get("tab") or "").strip().lower()
-            count = max(1, min(15, int(args.get("count", 1))))
-
-            if action == "back":
-                with kb.pressed(Key.alt):
-                    kb.press(Key.left)
-                    kb.release(Key.left)
-                return "Navigated back."
-            elif action == "forward":
-                with kb.pressed(Key.alt):
-                    kb.press(Key.right)
-                    kb.release(Key.right)
-                return "Navigated forward."
-            elif action in ["refresh", "reload"]:
-                kb.press(Key.f5)
-                kb.release(Key.f5)
-                return "Refreshed current page."
-            elif action in ["next_tab", "switch_tab"]:
-                if target_tab:
-                    for ct in _cdp_get_tabs():
-                        if target_tab in (ct.get("title") or "").lower() or target_tab in (ct.get("url") or "").lower():
-                            if _cdp_activate_tab(ct["id"]):
-                                return f"CDP switched directly to open tab '{ct.get('title')}'."
-                    matched_tab = _find_open_browser_tab(target_tab, indexed_elements, sw, active_window)
-                    if matched_tab:
-                        _human_click(matched_tab["cx"], matched_tab["cy"], settle=0.35)
-                        return f"Switched directly to open tab '{matched_tab['text']}'."
-                    win_match = find_os_window_by_keyword(target_tab)
-                    if win_match:
-                        focus_os_window(win_match[0])
-                        return f"Switched to your open '{win_match[1]}' window."
-                _send_ctrl_shortcut("tab", shift=False)
-                return "Switched to next tab."
-            elif action == "prev_tab":
-                _send_ctrl_shortcut("tab", shift=True)
-                return "Switched to previous tab."
-
-            elif action == "close_other_tabs":
-                # 1. Try CDP first if enabled
-                cdp_tabs = _cdp_get_tabs()
-                if cdp_tabs:
-                    active_cdp_id = cdp_tabs[0].get("id")
-                    for ct in cdp_tabs:
-                        t_title = (ct.get("title") or "").lower().strip()
-                        if t_title and len(t_title) > 3 and t_title in active_lower:
-                            active_cdp_id = ct.get("id")
-                            break
-                    closed_cdp = 0
-                    for ct in cdp_tabs:
-                        if ct.get("id") == active_cdp_id:
-                            continue
-                        t_combined = ((ct.get("title") or "") + " " + (ct.get("url") or "")).lower()
-                        if not target_tab or target_tab in ["all", "other", "others", "duplicate", "this"] or target_tab in t_combined:
-                            if _cdp_close_tab(ct["id"]):
-                                closed_cdp += 1
-                    if closed_cdp > 0:
-                        log_reversible_action("close_other_tabs", f"Closed {closed_cdp} background tabs", "reopen_tab", str(closed_cdp))
-                    return f"CDP Engine closed {closed_cdp} other tab(s) while keeping your active tab open."
-
-                # 2. Use Hit-Test Tab Scanner so even when Chrome reports 0 DOM elements, we find every open tab!
-                all_tabs = [e for e in indexed_elements if e["id"].lower() == "tabitem" or e["cy"] < 50]
-                if not all_tabs:
-                    all_tabs = _get_chrome_tabs_via_hittest(sw, active_window)
-
-                if not all_tabs:
-                    return "Could not detect open tabs on the browser tab bar."
-
-                active_tabs = [t for t in all_tabs if t.get("is_active")]
-                if not active_tabs:
-                    clean_win = re.sub(r"\s*-\s*(?:google\s+chrome|brave|microsoft\s+edge).*$", "", active_lower, flags=re.I).strip()
-                    for t in all_tabs:
-                        t_clean = t["text"].lower().strip()
-                        if t_clean and len(t_clean) > 3 and (t_clean[:14] in clean_win or clean_win[:14] in t_clean):
-                            active_tabs.append(t)
-                            break
-
-                if not active_tabs:
-                    return "Safety Abort: Could not verify which tab is currently active to protect it."
-
-                keep_cx = active_tabs[0]["cx"]
-                tabs_to_close = [t for t in all_tabs if abs(t["cx"] - keep_cx) > 25]
-
-                if target_tab and target_tab not in ["all", "other", "others", "duplicate", "duplicates", "this", "current"]:
-                    tabs_to_close = [t for t in tabs_to_close if target_tab in t["text"].lower()]
-
-                tabs_to_close.sort(key=lambda item: -item["cx"])
-                closed_count = 0
-                for t in tabs_to_close:
-                    _human_click(t["cx"], t["cy"], settle=0.22, button=Button.middle)
-                    closed_count += 1
-
-                if closed_count > 0:
-                    log_reversible_action("close_other_tabs", f"Closed {closed_count} background tabs", "reopen_tab", str(closed_count))
-                return f"Closed {closed_count} background tab(s) while protecting your current tab."
-
-            elif action in ["close_tab", "close"]:
-                if target_tab and target_tab not in active_lower and target_tab not in ["this", "current", "active", "one"]:
-                    for ct in _cdp_get_tabs():
-                        if target_tab in ((ct.get("title") or "") + (ct.get("url") or "")).lower():
-                            if _cdp_close_tab(ct["id"]):
-                                log_reversible_action("close_tab", f"Closed {ct.get('title')}", "reopen_tab", "1")
-                                return f"CDP closed background tab '{ct.get('title')}'."
-                    matched_tab = _find_open_browser_tab(target_tab, indexed_elements, sw, active_window)
-                    if matched_tab:
-                        _human_click(matched_tab["cx"], matched_tab["cy"], settle=0.25, button=Button.middle)
-                        log_reversible_action("close_tab", f"Closed {matched_tab['text']}", "reopen_tab", "1")
-                        return f"Closed background tab '{matched_tab['text']}'."
-
-                # Click inside safe neutral page area or send hardware VK_CONTROL + VK_W so Chrome ALWAYS closes the tab!
-                for _ in range(count):
-                    _send_ctrl_shortcut("w")
-                    time.sleep(0.18)
-                log_reversible_action("close_tab", f"Closed {count} tab(s)", "reopen_tab", str(count))
-                return f"Closed {count} tab(s) via hardware Ctrl+W."
-            elif action == "new_tab":
-                _send_ctrl_shortcut("t")
-                return "Opened new tab."
-            return f"Executed browser action '{action}'."
-
-        elif skill == "press_shortcut":
-            combo = str(args.get("keys", "")).strip().lower()
-            if combo in ["play_pause", "media_play_pause", "pause", "play"]:
-                # Hardware OS media play/pause interrupt (pauses background PW/YouTube/Spotify tabs)
-                ctypes.windll.user32.keybd_event(0xB3, 0, 0, 0)
-                time.sleep(0.05)
-                ctypes.windll.user32.keybd_event(0xB3, 0, 0x0002, 0)
-            elif combo in ["space", "k"]:
-                kb.press("k")
-                kb.release("k")
-            elif combo == "tab":
-                kb.press(Key.tab)
-                kb.release(Key.tab)
-            elif combo == "enter":
-                kb.press(Key.enter)
-                kb.release(Key.enter)
-            elif combo == "ctrl+t":
-                _send_ctrl_shortcut("t")
-            elif combo == "ctrl+w":
-                _send_ctrl_shortcut("w")
-            return f"Pressed shortcut '{combo}'."
-        
-        elif skill == "save_memory":
-            fact = str(args.get("fact") or args.get("text") or args.get("message") or "").strip()
-            key = str(args.get("key", "")).strip()
-            res = save_memory_fact(fact, key)
-            return f"Jarvis says: {res}"
-
-        elif skill == "set_schedule":
-            when = str(args.get("when", "+1m")).strip()
-            command = str(args.get("command", "")).strip()
-            return add_schedule(when, command)
-
-        elif skill == "wait":
-            seconds = min(10, max(1, int(args.get("seconds", 2))))
-            time.sleep(seconds)
-            return f"Waited {seconds} seconds."
-
-        elif skill == "respond":
-            message = (
-                args.get("message")
-                or args.get("response")
-                or args.get("answer")
-                or args.get("text")
-                or skill_payload.get("thought")
-                or "Task complete."
-            )
-            return f"Jarvis says: {str(message).strip()}"
-
-        elif skill in ["read_screen_text", "scan_to_workspace"]:
-            copied_text = _capture_active_screen_text()
-            if not copied_text:
-                return "Jarvis says: Screen text extraction failed or page is empty."
-
-            append_workspace(active_window, copied_text)
-
+                return "Scrolled to bottom."
+            sw, sh = get_screen_metrics()
+            amt = max(1, min(12, int(args.get("amount", 4) or 4)))
+            _precision_trackpad_scroll(direction, amt, sw, sh)
+            return f"Scrolled {direction} (amount={amt})."
+        if skill in ("add_to_cart", "buy_now"):
+            mapped = dict(args)
+            if skill == "buy_now":
+                mapped["buy_now"] = True
+            return _exec_add_to_cart(mapped, active_window=active_window)
+        if skill in ("read_screen_text", "scan_to_workspace"):
+            mapped = dict(args)
             if skill == "scan_to_workspace":
-                return f"Jarvis says: Pinned {len(copied_text)} characters from '{active_window}' to your research workspace."
-
-            clipped = copied_text[:4500]
-            return f"Jarvis says: [SYSTEM_SCREEN_DATA] {clipped}"
-
-        elif skill == "clear_workspace":
-            if not args.get("_confirmed"):
-                return save_pending_confirmation(skill_payload, "Wiping the research workspace is permanent. Shall I proceed, sir?")
+                mapped["pin_only"] = True
+            return _exec_read_screen_text(mapped, active_window=active_window)
+        if skill == "clear_workspace":
+            if not bool(args.get("_confirmed", False)):
+                return _save_confirmation({"skill": "clear_workspace", "args": {"_confirmed": True}}, "Wiping the research workspace is permanent. Proceed?")
             clear_workspace_file()
-            return "Jarvis says: Research workspace wiped clean for your new project."
+            return "Research workspace wiped clean."
+        if skill == "manage_tracker":
+            return manage_sqlite_tracker(args)
+        if skill == "daily_briefing":
+            return get_daily_briefing()
+        if skill == "system_status":
+            return get_system_status_report()
+        if skill == "save_memory":
+            return save_memory_fact(str(args.get("fact") or args.get("text") or ""), str(args.get("key") or ""))
+        if skill == "set_schedule":
+            return add_schedule(str(args.get("when", "+1m")), str(args.get("command", "")))
+        if skill == "wait":
+            secs = min(10, max(1, int(args.get("seconds", 2) or 2)))
+            time.sleep(secs)
+            return f"Waited {secs}s."
+        if skill == "respond":
+            return str(args.get("message") or args.get("response") or args.get("text") or "Done.")
 
-        return f"Unknown skill '{skill}'."
+        # Backward compatibility for reflex_router.py rules
+        if skill == "window_control":
+            act = str(args.get("action", "")).strip().lower()
+            return _exec_window_layout(args, snapshot=snapshot) if act in WINDOW_LAYOUT_ACTIONS else _exec_browser_tab_control(args, snapshot=snapshot)
+        if skill == "hardware_control":
+            act = str(args.get("action", "")).strip().lower()
+            if act in ("bluetooth_on", "bluetooth_off", "wifi_on", "wifi_off"):
+                r, s = act.split("_", 1)
+                return _exec_radio_control({"radio": r, "state": s}, snapshot=snapshot)
+            if act in ("dark_mode", "light_mode", "set_brightness", "brightness_up", "brightness_down"):
+                return _exec_display_control(args)
+            return _exec_audio_control(args)
+        if skill == "press_shortcut":
+            combo = str(args.get("keys", "")).strip().lower()
+            if combo in ("play_pause", "media_play_pause", "pause", "play"):
+                return _exec_audio_control({"action": "play_pause"})
+            return _exec_power_and_utility({"action": combo}, skill_payload)
+
+        return f"ERROR: Unknown skill '{skill}'."
     except Exception as e:
-        return f"Skill execution error isolated: {e}"
+        return f"ERROR: skills.py isolated error: {e}"
+
+
+execute_test_skill = execute_skill
+
+
+if __name__ == "__main__":
+    assert "powershell.exe" not in APP_CLOSE_MAP["terminal"]
+    assert _score_tab_match("yt", {"title": "Anupam Roy - YouTube", "url": "https://www.youtube.com"}) >= 0.90
+    assert _score_tab_match("gmail", {"title": "Inbox - edulife407@gmail.com", "url": ""}) >= 0.90
+    assert len(OS_TOOLS) == 10 and len(WEB_TOOLS) == 7 and len(TRACKER_TOOLS) == 3 and len(FILE_TOOLS) == 11
+    print("✅ Unified skills.py self-check passed | Status:", get_system_status_report())

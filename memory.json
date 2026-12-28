@@ -8,20 +8,20 @@
     "Sagnik Poddar's JEE Mains exam is on 22nd January",
     "Sagnik Poddar enjoys eating briyani"
   ],
-  "last_active_browser": "chrome",
+  "last_active_browser": "brave",
   "session_history": [
-    "User: Edge of this -> Jarvis: browser_nav({'action': 'prev_tab'})",
-    "User: close Brave -> Jarvis: close_app({'app_name': 'brave'})",
-    "User: tell me the time -> Jarvis: respond({'message': \"It's 1:32 PM, sir.\"})",
-    "User: And what is the AQI of Delhi right now -> Jarvis: respond({'message': 'Current AQI of Delhi is 120.'})",
-    "User: Are you sure about that -> Jarvis: respond({'message': 'Sure about what?'})",
-    "User: I'm telling that Arekshoi about the AQI of Delhi -> Jarvis: respond({'message': 'Current AQI of Delhi is 120.'})",
-    "User: So that are you sure about the AQI of Delhi -> Jarvis: respond({'message': 'Current AQI of Delhi is 120.'})",
-    "User: Edge, Jarvis, can you please answer? Well, it is 2 plus 2 -> Jarvis: respond({'message': '2+2 equals 4.'})",
-    "User: Didn't want you to check the screen, I asked you what is 2 plus 2 -> Jarvis: respond({'message': '2+2 equals 4.'})",
-    "User: And Kenepris also tell me what is the derivative of 10XDF -> Jarvis: respond({'message': 'Derivative is 10D.'})",
-    "User: I asked that what is the derivative of -> Jarvis: respond({'message': 'Derivative depends on function.'})",
-    "User: 10x, not 10x, it will be 10x -> Jarvis: respond({'message': '10x is 10x.'})"
+    "User: So, let's watch football videos -> Jarvis: Opening a football video for you now \u2014 sir.",
+    "User: Search for football videos -> Jarvis: youtube_search({'query': 'football videos', 'browser': ''})",
+    "User: Scroll down -> Jarvis: scroll_page({'direction': 'down', 'amount': 4})",
+    "User: Roll down -> Jarvis: Scrolling down the football feed now.",
+    "User: That's it, scroll down -> Jarvis: Done \u2014 still scrolling down through the football videos.",
+    "User: Crawl down -> Jarvis: Moved down smoothly with a crawl.",
+    "User: Down -> Jarvis: Heading down again.",
+    "User: Scroll down -> Jarvis: scroll_page({'direction': 'down', 'amount': 4})",
+    "User: Tap on the Mr. Lee's video -> Jarvis: click_element({'target': 'MrBeast video on the sidebar', 'x': 115, 'y': 486, '_vision_verified': True})",
+    "User: Mr Beast, when you Mr Beast -> Jarvis: Sir, I'm J.A.R.V.I.S. \u2014 not Mr Beast. I'm Tony Stark's AI partner, so I stick to the character. Want me to switch to a d",
+    "User: I told you to tap on the MrBeast football video that is showing you the screen -> Jarvis: click_element({'target': 'Beat Professional Athlete, Win $100,000 video thumbnail', 'x': 642, 'y': 752, '_vision_verified': True})",
+    "User: What was the video -> Jarvis: click_element({'target': 'Beat Professional Athlete, Win $100,000 video player', 'x': 664, 'y': 648, '_vision_verified': True})"
   ],
-  "last_active_site": "youtube"
+  "last_active_site": "brave"
 }

@@ -38,7 +38,7 @@ ACTIVE_TURN_ID = 0
 VOICE_TURN_COUNTER = 1
 
 # Direct in-memory Brain (Zero localhost:8000 HTTP lag or 1.5s cooldown!)
-JARVIS_BRAIN = DualHybridBrain(default_mode="CLOUD")
+JARVIS_BRAIN = DualHybridBrain(default_mode="LOCAL")
 
 
 def cancel_active_turn():
@@ -158,31 +158,19 @@ def restore_window_focus(hwnd: int):
 
 
 def is_instant_os_command(goal: str) -> bool:
-    gl = normalize_spoken_goal(goal).lower()
-    if any(p in gl for p in ["what time", "what is the time", "current time", "today's date", "switch to", "go back to"]):
+    """Returns True to SKIP the 450ms UIA DOM scan + screenshot for reflexes and pure conversation."""
+    gl = (goal or "").strip().lower()
+    if "[system_screen_data]" in gl:
         return True
-    # Text-only factual/math/live-web questions do not need a 450ms UIA DOM scan or screenshot
-    if any(p in gl for p in ["aqi", "air quality", "weather", "temperature", "squared", "integral", "derivative", "who is", "what is", "what's", "explain"]) and not any(s in gl for s in ["screen", "this page", "written", "summarize"]):
-        return True
-    if gl in [
-        "close this one", "close this", "close tab", "close this tab",
-        "delete this", "delete this one", "delete tab", "delete this tab",
-        "clear this", "clear tab", "clear this tab",
-        "go back", "back", "go forward", "refresh", "reload",
-        "next tab", "go to the next tab", "go to next tab", "switch to the next tab", "switch to next tab",
-        "prev tab", "previous tab", "go to the previous tab", "go to previous tab",
-        "switch to the previous tab", "switch to previous tab", "go back a tab", "last tab",
-        "pause", "play", "pause video", "pause the video", "pause the video that is playing",
-        "play video", "play the video", "stop video", "stop the video", "pause audio", "resume video",
-        "status report", "system status", "system health", "battery status",
-        "daily briefing", "morning briefing", "brief me", "undo", "undo that", "confirm", "yes", "cancel"
-    ]:
-        return True
-    if re.search(r"\b(?:add\s+(?:this\s+|that\s+|the\s+|.*?\s+)?to\s+(?:my\s+)?(?:cart|bag)|buy\s+now)\b", gl):
-        return True
-    if re.match(r"^(?:open|launch|start|close|scroll|scrool|glide)\b", gl):
-        return True
-    return False
+    visual_or_screen_triggers = [
+        "click", "tap", "press", "select", "choose", "pick", "enlarge", "filter",
+        "fill", "type ", "enter ", "input ", "sign in", "login", "submit", "button",
+        "kurta", "product", "thumbnail", "video", "image", "photo",
+        "first", "second", "third", "left", "right", "top", "bottom",
+        "screen", "this page", "read this", "summarize this", "what is written",
+        "pin this", "pin page", "workspace", "add to cart", "buy now",
+    ]
+    return not any(t in gl for t in visual_or_screen_triggers)
 
 
 def _is_tab_selected(ctrl, window_title: str, tab_name: str) -> bool:
@@ -286,9 +274,9 @@ def scan_screen_ui(screen_w: int, screen_h: int, fast_skip: bool = False) -> tup
     return ui_elements, fg_name
 
 
-def run_agent(user_goal: str, session_id: str, target_hwnd: int = 0) -> tuple[str, str, bool]:
+def run_agent(user_goal: str, session_id: str, target_hwnd: int = 0, voice_gen_id: int | None = None, turn_emotion: str = "normal") -> tuple[str, str, bool]:
     """
-    Executes a turn directly in memory with mid-flight cancellation checks (`TURN_CANCEL_EVENT`).
+    Executes a turn directly in memory with live sentence streaming & mid-flight cancellation checks.
     Returns `(last_status, spoken_reply, was_cancelled)`.
     """
     global ACTIVE_TURN_ID
@@ -337,6 +325,15 @@ def run_agent(user_goal: str, session_id: str, target_hwnd: int = 0) -> tuple[st
                 kill_switch_triggered=False,
             )
 
+            streamed_sentences: list[str] = []
+
+            def _on_live_sentence(sent: str):
+                if TURN_CANCEL_EVENT.is_set() or my_turn_id != ACTIVE_TURN_ID:
+                    return
+                streamed_sentences.append(sent)
+                if voice_gen_id is not None and VOICE_PLUGIN is not None and not VOICE_PLUGIN.detached:
+                    VOICE_PLUGIN.mouth.enqueue_sentence(sent, gen_id=voice_gen_id, emotion=turn_emotion)
+
             try:
                 stop_event = threading.Event()
                 loader_thread = threading.Thread(target=loading_animation, args=(stop_event,))
@@ -344,7 +341,13 @@ def run_agent(user_goal: str, session_id: str, target_hwnd: int = 0) -> tuple[st
                 loader_thread.start()
 
                 try:
-                    decision = JARVIS_BRAIN.decide(obs_payload, JARVIS_BRAIN.session_history[-5:])
+                    cb = _on_live_sentence if (voice_gen_id is not None and VOICE_PLUGIN is not None and not VOICE_PLUGIN.detached) else None
+                    decision = JARVIS_BRAIN.decide(
+                        obs_payload,
+                        JARVIS_BRAIN.session_history[-5:],
+                        stream_callback=cb,
+                        cancel_event=TURN_CANCEL_EVENT,
+                    )
                 finally:
                     stop_event.set()
                     loader_thread.join()
@@ -362,10 +365,22 @@ def run_agent(user_goal: str, session_id: str, target_hwnd: int = 0) -> tuple[st
             thought_str = decision.thought or ""
             speak_str = decision.speak_out_loud or ""
             print(f"Step {step} Thought: {thought_str}")
-            spoken_reply = speak_str
-            if speak_str:
-                print(f'  [Jarvis Voice] "{speak_str}"')
-                last_status = speak_str
+
+            # Play crisp HUD chime on 0.0s reflexes!
+            if thought_str.startswith("[FAST-ROUTER") and VOICE_PLUGIN is not None and not VOICE_PLUGIN.detached:
+                if hasattr(VOICE_PLUGIN.mouth, "play_ui_chime"):
+                    VOICE_PLUGIN.mouth.play_ui_chime()
+
+            if streamed_sentences:
+                last_status = " ".join(streamed_sentences)
+                spoken_reply = ""  # Already streamed live sentence-by-sentence!
+                if VOICE_PLUGIN is not None:
+                    VOICE_PLUGIN.mouth.is_waiting_for_brain = False
+            else:
+                spoken_reply = speak_str
+                if speak_str:
+                    print(f'  [Jarvis Voice] "{speak_str}"')
+                    last_status = speak_str
 
             text_to_type = str(decision.text_to_type or "").strip()
             tool_outputs = []
@@ -425,7 +440,13 @@ def handle_voice_command_from_plugin(voice_goal: str, gen_id: int, turn_emotion:
     session_id = f"voice_{int(time.time() * 1000)}_t{VOICE_TURN_COUNTER}"
     VOICE_TURN_COUNTER += 1
 
-    _, spoken_reply, was_cancelled = run_agent(voice_goal, session_id=session_id, target_hwnd=current_hwnd)
+    _, spoken_reply, was_cancelled = run_agent(
+        voice_goal,
+        session_id=session_id,
+        target_hwnd=current_hwnd,
+        voice_gen_id=gen_id,
+        turn_emotion=turn_emotion,
+    )
 
     if not was_cancelled and VOICE_PLUGIN is not None and not VOICE_PLUGIN.detached:
         VOICE_PLUGIN.mouth.speak_turn_answer(spoken_reply, gen_id=gen_id, emotion=turn_emotion)
