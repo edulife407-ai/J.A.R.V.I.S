@@ -710,18 +710,25 @@ def get_open_windows_and_apps() -> dict:
 # =====================================================================
 # 4. PER-BROWSER TAB AWARENESS (WITHOUT STEALING FOCUS)
 # =====================================================================
+_CDP_CACHE_DOWN_UNTIL = 0.0
+
+
 def _cdp_tabs_if_available() -> list[dict]:
+    global _CDP_CACHE_DOWN_UNTIL
+    if time.monotonic() < _CDP_CACHE_DOWN_UNTIL:
+        return []
     try:
         import requests
         res = requests.get(f"http://127.0.0.1:{CDP_PORT}/json/list", timeout=0.20)
         if res.status_code == 200:
+            _CDP_CACHE_DOWN_UNTIL = 0.0
             return [
                 {"title": (t.get("title") or "").strip(), "url": t.get("url") or "", "cdp_id": t.get("id")}
                 for t in res.json()
                 if t.get("type") == "page" and (t.get("title") or "").strip()
             ]
     except Exception:
-        pass
+        _CDP_CACHE_DOWN_UNTIL = time.monotonic() + 10.0
     return []
 
 
@@ -1531,6 +1538,9 @@ class SystemAwarenessDaemon:
         last_med = 0.0
         last_slow = 0.0
         last_radio = time.monotonic()
+        last_browser_key = None
+        last_tabs_scan = 0.0
+        last_ev_warn = 0.0
         cached_health = get_system_health(cpu_interval=None)
         cached_gpu = get_gpu_state()
         cached_audio = get_audio_state(manage_com=False)
@@ -1554,10 +1564,18 @@ class SystemAwarenessDaemon:
                 apps_info = get_open_windows_and_apps()
                 idle_sec = get_idle_seconds()
 
-                # MEDIUM TIER (2.0s): Browser Tabs + Live Audio Volume
+                # MEDIUM TIER: Browser Tabs (skip UIA rescan if unchanged) + Live Audio Volume
                 if force or (now - last_med) >= self.med_sec:
                     cached_audio = get_audio_state(manage_com=False)
-                    cached_browsers = get_browser_tabs_inventory(apps_info["windows"])
+                    b_key = tuple(
+                        (w["hwnd"], w["title"], bool(w.get("is_minimized")))
+                        for w in apps_info["windows"]
+                        if w.get("exe") in BROWSER_EXES
+                    )
+                    if force or b_key != last_browser_key or (now - last_tabs_scan) >= 12.0:
+                        cached_browsers = get_browser_tabs_inventory(apps_info["windows"])
+                        last_browser_key = b_key
+                        last_tabs_scan = now
                     last_med = now
 
                 # SLOW TIER (6.0s): Battery, CPU, RAM, GPU/VRAM/Temp, Brightness, Theme
@@ -1614,8 +1632,10 @@ class SystemAwarenessDaemon:
                     for ev in new_events:
                         try:
                             self.on_event(ev)
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            if (now - last_ev_warn) >= 60.0:
+                                last_ev_warn = now
+                                print(f"⚠️  [Awareness Event Warning] {e}")
 
                 self._wake_event.wait(timeout=self.fast_sec)
                 self._wake_event.clear()

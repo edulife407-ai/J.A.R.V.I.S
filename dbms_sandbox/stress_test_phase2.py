@@ -4,28 +4,32 @@ STANDALONE STRESS TEST FOR PHASE 2 (IDENTITY MARKDOWN + MEMORY GOVERNANCE).
 """
 import os
 import shutil
+import tempfile
 
 from db_flags import SafetySwitchboard
-from db_engine import JarvisDB, SANDBOX_DIR
+from db_engine import JarvisDB
 from memory_manager import MemoryManager
 
-TEST_DB = os.path.join(SANDBOX_DIR, "data", "_phase2_stress_test.sqlite3")
-TEST_BACKUP_DIR = os.path.join(SANDBOX_DIR, "backups", "_phase2_stress_backups")
-TEST_ID_DIR = os.path.join(SANDBOX_DIR, "_phase2_identity_test")
+_TMP_ROOT = tempfile.mkdtemp(prefix="jarvis_phase2_")
+TEST_DB = os.path.join(_TMP_ROOT, "_phase2_stress_test.sqlite3")
+TEST_BACKUP_DIR = os.path.join(_TMP_ROOT, "backups")
+TEST_ID_DIR = os.path.join(_TMP_ROOT, "identity")
 
 
 def _cleanup():
-    for suffix in ("", "-wal", "-shm"):
-        p = TEST_DB + suffix
-        if os.path.exists(p):
-            os.remove(p)
-    for d in (TEST_BACKUP_DIR, TEST_ID_DIR):
-        if os.path.isdir(d):
-            shutil.rmtree(d, ignore_errors=True)
+    shutil.rmtree(_TMP_ROOT, ignore_errors=True)
 
 
 def run_stress_tests():
+    try:
+        _run_stress_tests_inner()
+    finally:
+        _cleanup()
+
+
+def _run_stress_tests_inner():
     _cleanup()
+    os.makedirs(os.path.dirname(TEST_DB), exist_ok=True)
     passed = 0
     total = 6
 
@@ -81,7 +85,7 @@ def run_stress_tests():
         kind="semantic",
         subject="study_time",
         content="User often studies Physics late at night.",
-        confidence=0.78,
+        confidence=0.85,
         source_message_id=m1["id"],
     )
     r_sens_blocked = mm.propose_and_store(
@@ -169,6 +173,7 @@ def run_stress_tests():
     print("=" * 76)
     print(f"FINAL SCORE: {passed}/{total} PASSED")
     print("=" * 76)
+    assert passed == total, f"Phase 2 stress test failures: {passed}/{total}"
 
 
 if __name__ == "__main__":

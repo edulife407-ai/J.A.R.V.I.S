@@ -538,15 +538,19 @@ class JarvisFloatingBar:
             return
         self._closing = True
         self._cmd_q.put(("/quit", {"source": "ui"}))
-        # Give worker thread a moment to run hub.shutdown() before destroying Tk
-        self.root.after(1500, self._destroy_now)
+        # Give worker thread enough time to run hub.shutdown() cleanly before destroying Tk
+        self.root.after(4500, self._destroy_now)
 
     def _destroy_now(self):
         if self._closed:
             return
         self._closed = True
-        sys.stdout = self._orig_stdout
-        sys.stderr = self._orig_stderr
+        for attr, orig in (("stdout", self._orig_stdout), ("stderr", self._orig_stderr)):
+            cur = getattr(sys, attr, None)
+            if isinstance(cur, _StdoutTee):
+                setattr(sys, attr, orig)
+            elif isinstance(getattr(cur, "_orig", None), _StdoutTee):
+                cur._orig = orig
         try:
             self.root.destroy()
         except Exception:
@@ -593,8 +597,14 @@ class JarvisFloatingBar:
 
     def run_with(self, worker_fn) -> None:
         start_panic_listener()
-        threading.Thread(target=worker_fn, args=(self,), daemon=True).start()
-        self.root.mainloop()
+        worker_t = threading.Thread(target=worker_fn, args=(self,), daemon=True)
+        worker_t.start()
+        try:
+            self.root.mainloop()
+        except KeyboardInterrupt:
+            self._on_quit()
+            worker_t.join(timeout=4.0)
+            self._destroy_now()
 
 
 if __name__ == "__main__":

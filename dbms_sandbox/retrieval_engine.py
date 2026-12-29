@@ -200,9 +200,12 @@ class RetrievalEngine:
         clauses = []
         params: list = []
 
-        st_placeholders = ",".join("?" for _ in statuses)
-        clauses.append(f"m.status IN ({st_placeholders})")
-        params.extend(statuses)
+        if statuses:
+            st_placeholders = ",".join("?" for _ in statuses)
+            clauses.append(f"m.status IN ({st_placeholders})")
+            params.extend(statuses)
+        else:
+            clauses.append("1 = 0")
 
         # Never leak expired memories even before the next sweep runs
         clauses.append("(m.expires_at IS NULL OR m.expires_at > ?)")
@@ -286,10 +289,15 @@ class RetrievalEngine:
         for row, rel in zip(rows, raw_bm25):
             haystack = f"{row.get('subject') or ''} {row.get('content') or ''} {row.get('normalized_key') or ''}".lower()
             if tokens:
-                hits = sum(1 for t in tokens if t in haystack)
+                hits = sum(
+                    1 for t in tokens
+                    if (t in haystack) or (len(t) >= 4 and t[:4] in haystack)
+                )
                 overlap = hits / len(tokens)
-                # Drop accidental single-word noise on multi-word queries
-                if (len(tokens) >= 2 and overlap < 0.34 and hits < 2) or hits == 0:
+                # Only drop 0-hit rows on plain SQL fallback; preserve FTS5 Porter-stemmed hits when max_bm25 > 0
+                if max_bm25 == 0 and hits == 0:
+                    continue
+                if max_bm25 == 0 and len(tokens) >= 2 and overlap < 0.34 and hits < 2:
                     continue
             else:
                 overlap = 0.0

@@ -140,11 +140,21 @@ _PIVOT_SPLIT_RE = re.compile(
 )
 
 _NON_YT_SEARCH_RE = re.compile(
-    r"\b(?:file|files|folder|folders|drive|pdf|txt|md|py|amazon|flipkart|myntra|"
-    r"google|spotify|liked\s+songs|playlist|gmail|email)\b|[cde]:\\",
+    r"\b(?:file|files|folder|folders|drive|amazon|flipkart|myntra|"
+    r"google|spotify|liked\s+songs|playlist|gmail|email|online|internet)\b|"
+    r"\b(?:the\s+web|web\s+for|web\s+search|and\s+retrieve)\b|\.(?:pdf|txt|md|py)\b|[cde]:\\",
     flags=re.I,
 )
 _FACTUAL_Q_PREFIX_RE = re.compile(r"^(?:what|who|why|how|when|where|explain|solve)\b", flags=re.I)
+_STUDY_QUESTION_RE = re.compile(
+    r"^(?:what|why|how|who|when|where|explain|define|derive|solve|calculate|tell\s+me)\b",
+    flags=re.I,
+)
+_BROWSER_WIN_RE = re.compile(r"\b(?:brave|chrome|edge|firefox|youtube)\b", flags=re.I)
+_ORDINAL_IDX_MAP = {
+    "first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3,
+    "fourth": 4, "4th": 4, "fifth": 5, "5th": 5,
+}
 
 
 def light_phonetic_cleanup(raw_text: str) -> str:
@@ -174,6 +184,8 @@ def normalize_spoken_goal(raw_goal: str) -> str:
     g = g.strip(" .?!,;:\"'")
     for pat, repl in _REFLEX_PHONETIC_FIXES:
         g = re.sub(pat, repl, g, flags=re.I)
+    for bad, good in load_learned_overrides().get("phonetic_fixes", {}).items():
+        g = re.sub(rf"\b{re.escape(bad)}\b", good, g, flags=re.I)
 
     if _TRAILING_ABORT_RE.search(g):
         return "cancel"
@@ -189,9 +201,22 @@ def normalize_spoken_goal(raw_goal: str) -> str:
         g = pivoted
 
     g = re.sub(
-        r"^(?:(?:no|okay|ok|hello|hi|hey|well|so)[\s,.:;-]+|(?:hey|okay|ok|yo)\s+jarvis[\s,.:;-]*|jarvis[\s,.:;-]*|"
+        r"^(?:(?:no|okay|ok|okay\s+so|ok\s+so|hello|hi|hey|well|so|"
+        r"(?:that(?:'s|\s+is)\s+)?(?:all\s*right|alright)|let'?s|lest|now)[\s,.:;-]+|"
+        r"(?:hey|okay|ok|yo)\s+jarvis[\s,.:;-]*|jarvis[\s,.:;-]*|"
         r"can\s+you\s+please[\s,]*|could\s+you\s+please[\s,]*|would\s+you\s+please[\s,]*|"
         r"can\s+you[\s,]*|could\s+you[\s,]*|please[\s,]*|just[\s,]*)+",
+        "",
+        g,
+        flags=re.I,
+    ).strip(" .?!,;:\"'")
+    # Collapse immediate comma-repeated spoken stutters ("other tab, other tab")
+    g = re.sub(r"\b([a-z0-9]+(?:\s+[a-z0-9]+)?)\s*,\s*\1\b", r"\1", g, flags=re.I)
+    g = re.sub(
+        r"^(?:(?:and|also)|(?:to\s+)?say)\s+(?=(?:open|launch|start|close|quit|exit|kill|switch|go|search|find|"
+        r"play|pause|resume|stop|mute|unmute|set|turn|toggle|maximize|minimize|snap|scroll|"
+        r"lock|undo|refresh|reload|next|prev|previous|full\s*screen|theat(?:er|re)\s+mode|"
+        r"dark\s+mode|light\s+mode|brightness|volume|bluetooth|wifi|wi-fi|reopen|restore|zoom)\b)",
         "",
         g,
         flags=re.I,
@@ -284,7 +309,7 @@ def _build_rules() -> list[tuple[re.Pattern, callable]]:
         browser = APP_ALIASES.get((m.group(2) or "").strip(), (m.group(2) or "").strip()) if m.lastindex and m.lastindex >= 2 else ""
         q, extra_b = _clean_search_query(raw_q)
         browser = browser or extra_b
-        if not q or q in ("youtube", "yt", "search youtube", "searching youtube") or _FACTUAL_Q_PREFIX_RE.match(q):
+        if not q or q in ("youtube", "yt", "search youtube", "searching youtube"):
             return None
         args = {"query": q}
         if browser:
@@ -325,13 +350,13 @@ def _build_rules() -> list[tuple[re.Pattern, callable]]:
         (re.compile(r"^close\s+(?:the\s+)?(?:next|right)\s+tab$|^close\s+(?:the\s+)?tab\s+after\s+this$"),
          lambda m: _pack("browser_tab_control", {"action": "close_next_tab"}, "Close next tab")),
         (re.compile(
-            r"^(?:close|clear|delete|remove)\s+(?:all\s+(?:the\s+)?|every\s+)?(?:other\s+)?tabs?\s+"
+            r"^(?:close|clear|delete|remove)\s+(?:all\s+(?:the\s+)?|the\s+|every\s+)?(?:other\s+)?tabs?[\s,]+"
             r"(?:except|other\s+than|apart\s+from|excluding)\s+(?:this(?:\s+one|\s+tab)?|current(?:\s+one|\s+tab)?|the\s+current\s+tab)$|"
-            r"^(?:close|clear|delete|remove)\s+(?:all\s+)?other\s+tabs?$|"
+            r"^(?:close|clear|delete|remove)\s+(?:all\s+|the\s+)?other\s+tabs?$|"
             r"^keep\s+only\s+(?:this(?:\s+tab|\s+one)?|the\s+current\s+tab)$"
         ), lambda m: _pack("browser_tab_control", {"action": "close_other_tabs"}, "Close all tabs except active")),
         (re.compile(
-            r"^(?:close|clear|delete|remove)\s+(?:all\s+(?:the\s+)?|every\s+)?(?:other\s+)?tabs?\s+"
+            r"^(?:close|clear|delete|remove)\s+(?:all\s+(?:the\s+)?|the\s+|every\s+)?(?:other\s+)?tabs?[\s,]+"
             r"(?:except|other\s+than|apart\s+from|excluding)\s+(.+?)(?:\s+tab)?$|"
             r"^keep\s+only\s+(?:the\s+)?(.+?)(?:\s+tab)?$"
         ), lambda m: _pack(
@@ -416,13 +441,18 @@ def _build_rules() -> list[tuple[re.Pattern, callable]]:
          lambda m: _pack("audio_control", {"action": "prev_track"}, "Previous track")),
 
         # --- 5. VIDEO PLAYER, WINDOW & LOCK MUSCLE MEMORY (Fullscreen MUST precede generic maximize) ---
-        (re.compile(r"^(?:(?:enter|exit|leave|toggle)\s+)?full\s*screen$|^make\s+(?:it|this|the\s+video)\s+full\s*screen$|^maximize\s+(?:the\s+)?video(?:\s+playing)?$"),
+        (re.compile(
+            r"^(?:(?:enter|exit|leave|toggle|turn\s+on|switch\s+to)\s+)?full\s*screen"
+            r"(?:\s+(?:(?:this|the)\s+)?(?:(?:currently\s+)?playing\s+)?(?:youtube\s+)?video.*)?$|"
+            r"^make\s+(?:it|this|the\s+(?:youtube\s+)?video)\s+full\s*screen$|"
+            r"^maximize\s+(?:this|the)\s+(?:(?:currently\s+)?playing\s+)?(?:youtube\s+)?video(?:\b.*)?$"
+        ),
          lambda m: _pack("window_layout", {"action": "fullscreen"}, "Toggle video fullscreen")),
         (re.compile(r"^(?:toggle\s+)?theat(?:er|re)\s+mode$"),
          lambda m: _pack("window_layout", {"action": "theater_mode"}, "Toggle theater mode")),
-        (re.compile(r"^minimize(?:\s+(?:it|this|the))?(?:\s+window)?$"),
+        (re.compile(r"^minimize(?:\s+(?:it|this|the))?(?:\s+(?:browser|active|current))?(?:\s+window)?$"),
          lambda m: _pack("window_layout", {"action": "minimize"}, "Minimize window")),
-        (re.compile(r"^maximize(?:\s+(?:it|this|the))?(?:\s+window)?$"),
+        (re.compile(r"^maximize(?:\s+(?:it|this|the))?(?:\s+(?:browser|active|current))?(?:\s+window)?$"),
          lambda m: _pack("window_layout", {"action": "maximize"}, "Maximize window")),
         (re.compile(r"^snap(?:\s+(?:this|the))?(?:\s+window)?\s+(?:to\s+)?(?:the\s+)?(left|right)$"),
          lambda m: _pack("window_layout", {"action": f"snap_{m.group(1)}"}, f"Snap window {m.group(1)}")),
@@ -440,6 +470,85 @@ def _build_rules() -> list[tuple[re.Pattern, callable]]:
 
 
 COMPILED_RULES = _build_rules()
+
+
+def _match_browser_bucket(cleaned: str) -> list[dict] | None:
+    if re.match(r"^(?:reopen|restore|undo\s+close)\s+(?:the\s+)?(?:last\s+|closed\s+)?tab$|^reopen\s+closed\s+tab$", cleaned):
+        return _pack("browser_tab_control", {"action": "reopen_tab"}, "Reopen last closed tab")
+    if re.match(r"^zoom\s+in(?:\s+browser|\s+page)?$", cleaned):
+        return _pack("browser_tab_control", {"action": "zoom_in"}, "Zoom browser in")
+    if re.match(r"^zoom\s+out(?:\s+browser|\s+page)?$", cleaned):
+        return _pack("browser_tab_control", {"action": "zoom_out"}, "Zoom browser out")
+    if re.match(r"^(?:reset\s+zoom|zoom\s+reset|default\s+zoom|actual\s+size)$", cleaned):
+        return _pack("browser_tab_control", {"action": "zoom_reset"}, "Reset browser zoom")
+    return None
+
+
+def _match_youtube_bucket(cleaned: str) -> list[dict] | None:
+    # 1. Pick Nth video slot (also captures optional "...and start it from the beginning")
+    m_nth = re.match(
+        r"^(?:tap|click|select|play|open)(?:\s+on)?\s+(?:the\s+)?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)"
+        r"\s+(?:youtube\s+)?video(?:\s+(?:and\s+)?(?:start(?:\s+it)?\s+from\s+(?:the\s+)?(?:beginning|start)|from\s+(?:the\s+)?start|restart(?:\s+it)?))?$",
+        cleaned,
+    )
+    if m_nth:
+        idx = _ORDINAL_IDX_MAP[m_nth.group(1)]
+        restart = bool(re.search(r"beginning|from\s+(?:the\s+)?start|restart", cleaned))
+        return _pack(
+            "window_layout",
+            {"action": "play_nth_video", "value": idx, "restart": restart},
+            f"Play YouTube video #{idx}" + (" from beginning" if restart else ""),
+        )
+
+    # 2. Captions / subtitles toggle
+    if re.match(r"^(?:(?:turn\s+(?:on|off)|enable|disable|toggle|show|hide)\s+)?(?:the\s+)?(?:closed\s+)?(?:captions|subtitles)$", cleaned):
+        return _pack("window_layout", {"action": "captions"}, "Toggle YouTube captions")
+
+    # 3. Restart / seek slot
+    if re.match(
+        r"^(?:start(?:\s+(?:it|this|the\s+video))?\s+from\s+(?:the\s+)?(?:beginning|start)|"
+        r"started\s+from\s+(?:the\s+)?(?:beginning|start)|restart(?:\s+(?:this|the))?(?:\s+video)?|"
+        r"start\s+over|from\s+the\s+(?:beginning|start))$",
+        cleaned,
+    ):
+        return _pack("window_layout", {"action": "restart"}, "Restart YouTube video")
+
+    m_seek = re.match(
+        r"^(?:(skip(?:\s+forward|\s+ahead)?|forward|fast\s*forward|jump\s+ahead|seek\s+forward)|"
+        r"(rewind|skip\s+back|seek\s+back|go\s+back(?:ward)?|backward))"
+        r"(?:\s+(?:by\s+)?(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes))?(?:\s+video)?$",
+        cleaned,
+    )
+    if m_seek:
+        is_fwd = bool(m_seek.group(1))
+        num_str, unit = m_seek.group(3), (m_seek.group(4) or "")
+        # Let bare "go back" stay browser back navigation when no duration is given
+        if m_seek.group(2) == "go back" and not num_str:
+            return None
+        delta = int(num_str) * (60 if unit.startswith("m") else 1) if num_str else 10
+        delta = max(1, min(3600, delta)) * (1 if is_fwd else -1)
+        return _pack("window_layout", {"action": "seek", "value": delta}, f"Seek YouTube {delta:+d}s")
+
+    # 4. Playback speed slot (single compact parser)
+    if not re.search(r"\b(?:and|then)\b", cleaned) and (
+        re.search(r"\b(?:speed|playback|double\s+speed|half\s+speed|normal\s+speed)\b", cleaned)
+        or re.match(r"^(?:speed\s+up|slow\s+down|faster|slower|make\s+it\s+\d+(?:\.\d+)?\s*x)$", cleaned)
+    ):
+        nums = re.findall(r"(\d+(?:\.\d+)?)\s*x?\b", cleaned)
+        if "double" in cleaned:
+            return _pack("window_layout", {"action": "set_speed", "value": 2.0}, "YouTube speed 2.0x")
+        if "half" in cleaned:
+            return _pack("window_layout", {"action": "set_speed", "value": 0.5}, "YouTube speed 0.5x")
+        if nums:
+            rate = max(0.25, min(3.0, float(nums[-1])))
+            return _pack("window_layout", {"action": "set_speed", "value": rate}, f"YouTube speed {rate}x")
+        if any(w in cleaned for w in ("normal", "default", "reset", "regular")):
+            return _pack("window_layout", {"action": "set_speed", "value": 1.0}, "YouTube speed 1.0x")
+        if any(w in cleaned for w in ("faster", "speed up", "increase")):
+            return _pack("window_layout", {"action": "speed_up"}, "YouTube speed up")
+        if any(w in cleaned for w in ("slower", "slow down", "decrease")):
+            return _pack("window_layout", {"action": "speed_down"}, "YouTube speed down")
+    return None
 
 
 def match_system_reflex(
@@ -463,6 +572,15 @@ def match_system_reflex(
         if re.match(r"^(?:close+|quit|exit|kill)\s+(?:it|that)$", cleaned):
             return _pack("app_control", {"action": "close", "app_name": last_app}, f"Close last app '{last_app}'")
 
+    win_low = (active_window or "").lower()
+    is_study_question = bool(_STUDY_QUESTION_RE.match(cleaned))
+
+    # YouTube context bucket runs before multi-step 'and' guard so combined play+restart matches 1 slot
+    if "youtube" in win_low and not is_study_question:
+        yt_hit = _match_youtube_bucket(cleaned)
+        if yt_hit:
+            return yt_hit
+
     # Only defer to Intent Wall when 'and' joins a second action verb (not "oscillation and wave")
     if re.search(
         r"\bthen\b|\band\s+(?:also\s+)?(?:open|launch|start|close|quit|exit|kill|switch|go|search|find|"
@@ -471,7 +589,10 @@ def match_system_reflex(
     ):
         return None
 
-    # Contextual previous/next video: browser back / Shift+N on YouTube, media keys elsewhere
+    if not is_study_question and (_BROWSER_WIN_RE.search(win_low) or any(k in cleaned for k in ("tab", "zoom", "brave", "chrome", "edge", "firefox"))):
+        br_hit = _match_browser_bucket(cleaned)
+        if br_hit:
+            return br_hit
     win_low = (active_window or "").lower()
     if re.match(r"^(?:play\s+(?:the\s+)?)?(?:previous|prev|last)\s+video$", cleaned):
         if any(b in win_low for b in ("youtube", "brave", "chrome", "edge", "firefox")):

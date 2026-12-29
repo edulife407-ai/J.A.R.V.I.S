@@ -17,8 +17,6 @@ import webbrowser
 from ctypes import wintypes
 from urllib.parse import urlencode
 
-import mss
-import numpy as np
 import requests
 from pynput import keyboard as kb
 from pynput.mouse import Button, Controller as MouseController
@@ -28,12 +26,6 @@ try:
     load_dotenv(dotenv_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"), override=False)
 except Exception:
     pass
-
-try:
-    import cv2
-    HAS_CV2 = True
-except Exception:
-    HAS_CV2 = False
 
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -55,9 +47,8 @@ DEFAULT_MODEL = "SparkLLM/Spark-X2.6-4B:q4_k_m"
 NUM_CTX = 3584  # Match jarvis.py & intent_wall.py so Ollama keeps KV cache hot
 
 OPTIC_GEMINI_MODELS = [
-    "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
-    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
 ]
 
 user32 = ctypes.windll.user32
@@ -425,6 +416,15 @@ def scan_uia_elements(hwnd: int, bounds: tuple[int, int, int, int], max_items: i
 
 
 def scan_ocr_elements(bounds: tuple[int, int, int, int], max_items: int = 95, min_score: float = 0.55) -> list[dict]:
+    import mss
+    import numpy as np
+    try:
+        import cv2
+        has_cv2 = True
+    except Exception:
+        cv2 = None
+        has_cv2 = False
+
     wl, wt, wr, wb = bounds
     with mss.MSS() as sct:
         shot = sct.grab({"left": wl, "top": wt, "width": wr - wl, "height": wb - wt})
@@ -432,7 +432,7 @@ def scan_ocr_elements(bounds: tuple[int, int, int, int], max_items: int = 95, mi
 
     scale = 1.0
     h, w = img_bgr.shape[:2]
-    if HAS_CV2 and w > 1280:
+    if has_cv2 and w > 1280:
         scale = 1280.0 / w
         img_bgr = cv2.resize(img_bgr, (1280, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
 
@@ -554,28 +554,38 @@ def wait_for_window_ready(
     return False
 
 
-def _wait_for_ui_change(prev_title: str, prev_labels: set[str], max_wait: float = 1.4) -> str:
-    """Returns the current window title as soon as window title or UIA labels change after an action."""
-    time.sleep(0.18)
+def _wait_for_ui_change(
+    prev_title: str,
+    prev_labels: set[str],
+    max_wait: float = 2.2,
+    include_shift: bool = False,
+):
+    """Returns the current window title (and optionally major UIA shift flag) after an action."""
+    time.sleep(0.12)
     hwnd, _ = get_active_window_rect()
     title = get_window_title(hwnd)
     if not prev_labels:
-        time.sleep(min(0.45, max(0.0, max_wait - 0.18)))
-        return get_window_title(get_active_window_rect()[0])
-    deadline = time.perf_counter() + max(0.15, max_wait - 0.18)
+        time.sleep(min(0.45, max(0.0, max_wait - 0.12)))
+        out_title = get_window_title(get_active_window_rect()[0])
+        return (out_title, False) if include_shift else out_title
+    deadline = time.perf_counter() + max(0.12, max_wait - 0.12)
+    ui_shifted = False
     while time.perf_counter() < deadline:
         check_abort()
         hwnd, bounds = get_active_window_rect()
         title = get_window_title(hwnd)
         if title != prev_title:
-            time.sleep(0.15)
-            return title
+            time.sleep(0.12)
+            return (title, ui_shifted) if include_shift else title
         els, _, _ = scan_uia_elements(hwnd, bounds, max_items=25)
         curr_labels = {e["label"][:24] for e in els}
-        if curr_labels and not curr_labels.issubset(prev_labels):
-            return title
-        time.sleep(0.16)
-    return title
+        new_count = len(curr_labels - prev_labels)
+        if new_count >= 3:
+            ui_shifted = True
+        if curr_labels and (new_count >= 3 or not curr_labels.issubset(prev_labels)):
+            return (title, ui_shifted) if include_shift else title
+        time.sleep(0.12)
+    return (title, ui_shifted) if include_shift else title
 
 
 # =====================================================================
@@ -601,10 +611,18 @@ def optic_nerve_locate(target_desc: str, bounds: tuple[int, int, int, int]) -> t
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     if not api_key or not target_desc:
         return None
+    try:
+        from idle_coach import is_cloud_provider_disabled, mark_cloud_provider_disabled
+    except Exception:
+        is_cloud_provider_disabled = lambda _p: False
+        mark_cloud_provider_disabled = lambda _p, _r="": None
+    if is_cloud_provider_disabled("gemini"):
+        return None
 
     check_abort()
     wl, wt, wr, wb = bounds
     try:
+        import mss
         from PIL import Image
         with mss.MSS() as sct:
             shot = sct.grab({"left": wl, "top": wt, "width": wr - wl, "height": wb - wt})
@@ -641,6 +659,9 @@ def optic_nerve_locate(target_desc: str, bounds: tuple[int, int, int, int]) -> t
             t0 = time.perf_counter()
             res = requests.post(url, json=payload, timeout=8)
             check_abort()
+            if res.status_code in (401, 403):
+                mark_cloud_provider_disabled("gemini", f"HTTP {res.status_code}")
+                break
             if res.status_code != 200:
                 continue
             raw = res.json()["candidates"][0]["content"]["parts"][0]["text"]
@@ -652,6 +673,14 @@ def optic_nerve_locate(target_desc: str, bounds: tuple[int, int, int, int]) -> t
             xy = _box2d_in_bounds(data.get("box_2d"), bounds)
             if xy:
                 lbl = str(data.get("label") or target_desc)[:60]
+                zone = _zone_for_point(xy[0], xy[1], bounds)
+                tlow = target_desc.lower()
+                if zone == "R" and not re.search(r"\b(?:sidebar|right|up\s*next|recommended|panel)\b", tlow):
+                    print(f"   👁️ [Optic Nerve | {model_name}] Ignored right-sidebar zone 'R' hit '{lbl}' @ {xy}")
+                    return None
+                if "queue" in tlow and zone == "B" and not re.search(r"\b(?:open|view|show|clear)\s+(?:the\s+)?queue\b", tlow):
+                    print(f"   👁️ [Optic Nerve | {model_name}] Ignored bottom-bar Queue decoy hit '{lbl}' @ {xy}")
+                    return None
                 print(f"   👁️ [Optic Nerve | {model_name} | {ms:.0f}ms] Locked '{lbl}' @ {xy}")
                 return xy[0], xy[1], lbl
         except AbortedByUser:
@@ -738,7 +767,7 @@ def type_text(text: str, clear_first: bool = False, submit: bool = False, submit
         if part:
             kbd.type(part)
         if idx < len(parts) - 1:
-            press_hotkey("enter")
+            press_hotkey("shift", "enter")
     if submit:
         time.sleep(submit_delay)
         press_hotkey("enter")
@@ -823,12 +852,20 @@ def _detect_model() -> str:
     return DEFAULT_MODEL
 
 
+GROQ_GUI_MODEL = "llama-3.3-70b-versatile"
+_LANE4_GROQ_COOLDOWN_UNTIL = 0.0
+
+
 def _ask_spark_gui(goal: str, win_title: str, elements: list[dict], history: list[str], model: str) -> dict:
+    global _LANE4_GROQ_COOLDOWN_UNTIL
     try:
-        from idle_coach import load_playbook
+        from idle_coach import load_playbook, is_cloud_provider_disabled, mark_cloud_provider_disabled
         pb = load_playbook("gui")
     except Exception:
         pb = ""
+        is_cloud_provider_disabled = lambda _p: False
+        mark_cloud_provider_disabled = lambda _p, _r="": None
+
     sys_prompt = f"{LANE4_PROMPT}\n\n{pb}" if pb else LANE4_PROMPT
     shown = _filter_for_spark(elements, goal, max_send=32)
     screen_lines = "\n".join(f"[{e['id']}] ({e['role']}|{e.get('zone', 'C')}) {e['label']}" for e in shown)
@@ -839,6 +876,42 @@ def _ask_spark_gui(goal: str, win_title: str, elements: list[dict], history: lis
         f"PREVIOUS ACTIONS:\n{hist_txt}\n\n"
         f"VISIBLE ELEMENTS:\n{screen_lines}"
     )
+
+    groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    if groq_key and not is_cloud_provider_disabled("groq") and time.monotonic() >= _LANE4_GROQ_COOLDOWN_UNTIL:
+        try:
+            g_res = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                json={
+                    "model": GROQ_GUI_MODEL,
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "temperature": 0.0,
+                    "max_tokens": 180,
+                    "response_format": {"type": "json_object"},
+                },
+                timeout=4.5,
+            )
+            if g_res.status_code in (401, 403):
+                mark_cloud_provider_disabled("groq", f"HTTP {g_res.status_code}")
+                print(f"   ⚠️  [LANE 4] Groq auth error (HTTP {g_res.status_code}) — falling back to local Spark.")
+            elif g_res.status_code == 429:
+                _LANE4_GROQ_COOLDOWN_UNTIL = time.monotonic() + 900.0
+                print("   ⚠️  [LANE 4] Groq rate-limited (HTTP 429) — cooling down 15m, falling back to local Spark.")
+            elif g_res.status_code == 200:
+                g_raw = ((g_res.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                gs, ge = g_raw.find("{"), g_raw.rfind("}")
+                if gs != -1 and ge > gs:
+                    parsed = json.loads(g_raw[gs:ge + 1])
+                    if isinstance(parsed, dict) and parsed.get("action"):
+                        parsed["_engine"] = "groq"
+                        return parsed
+        except Exception as e:
+            print(f"   ⚠️  [LANE 4] Groq fallback to Spark ({e}).")
+
     payload = {
         "model": model,
         "messages": [
@@ -863,14 +936,19 @@ def _ask_spark_gui(goal: str, win_title: str, elements: list[dict], history: lis
     start, end = raw.find("{"), raw.rfind("}")
     if start == -1 or end <= start:
         raise ValueError(f"Non-JSON response: {raw[:120]}")
-    return json.loads(raw[start:end + 1])
+    out_obj = json.loads(raw[start:end + 1])
+    if isinstance(out_obj, dict):
+        out_obj["_engine"] = "spark"
+    return out_obj
 
 
 def run_lane4_task(goal: str, max_steps: int = 8, model: str | None = None, use_ocr: str = "auto") -> str:
-    """Runs the local GUI perceive -> Spark decide -> act loop with Optic Nerve vision fallback."""
+    """Runs the local GUI perceive -> Groq/Spark decide -> act loop with Optic Nerve vision fallback."""
     start_panic_listener()
     reset_abort()
     mdl = model or _detect_model()
+    is_oneshot_goal = not bool(re.search(r"\b(?:and|then|replay|beginning|queue|send)\b", goal or "", flags=re.I))
+    nav_done = False
     history: list[str] = []
     opened_modals: set[str] = set()
     typed_already: set[tuple[str, str]] = set()
@@ -897,6 +975,7 @@ def run_lane4_task(goal: str, max_steps: int = 8, model: str | None = None, use_
             prev_uia_labels = {e["label"][:24] for e in elements if e.get("src") == "uia"}
             decision = _ask_spark_gui(goal, win_title, elements, history, mdl)
             check_abort()
+            engine_tag = str(decision.pop("_engine", "spark") or "spark")
             act = str(decision.get("action") or "").strip().lower()
             if act in ("submit", "press", "tap") and decision.get("id") is not None:
                 act = "click"
@@ -908,7 +987,7 @@ def run_lane4_task(goal: str, max_steps: int = 8, model: str | None = None, use_
 
             reason = str(decision.get("reason") or "").strip()
             ms = (time.perf_counter() - t0) * 1000.0
-            print(f"🤖 [LANE 4 | Step {step} | {mode} | {ms:.0f}ms] {act}: {reason or decision.get('message', '')}")
+            print(f"🤖 [LANE 4 | Step {step} | {mode} | {engine_tag} | {ms:.0f}ms] {act}: {reason or decision.get('message', '')}")
 
             if act == "done":
                 err_el = next((e for e in elements if ERROR_DIALOG_RE.search(e["label"])), None)
@@ -932,6 +1011,9 @@ def run_lane4_task(goal: str, max_steps: int = 8, model: str | None = None, use_
             consecutive_waits = 0
 
             if act == "vision":
+                if is_oneshot_goal and nav_done:
+                    _record(step, "Single-target navigation already succeeded ([PAGE CHANGED]) — do NOT call Vision; return 'done' NOW unless an error dialog is open.")
+                    continue
                 target_desc = str(decision.get("target") or "").strip()
                 if not target_desc:
                     _record(step, "vision action missing 'target' description.")
@@ -968,8 +1050,16 @@ def run_lane4_task(goal: str, max_steps: int = 8, model: str | None = None, use_
                     out = click_point(vx, vy, double=dbl, button=btn, label=vlabel)
                     if out.startswith("CONFIRMATION_REQUIRED"):
                         return out
-                    new_title = _wait_for_ui_change(win_title, prev_uia_labels, max_wait=1.4)
-                    nav = f" [PAGE CHANGED -> '{new_title[:65]}']" if (new_title and new_title != win_title) else ""
+                    new_title, ui_shifted = _wait_for_ui_change(win_title, prev_uia_labels, max_wait=2.2, include_shift=True)
+                    if new_title and new_title != win_title:
+                        nav = f" [PAGE CHANGED -> '{new_title[:65]}']"
+                        if is_oneshot_goal:
+                            nav_done = True
+                            nav += " — single-target goal navigated; return 'done' immediately unless an error dialog is visible."
+                    elif ui_shifted:
+                        nav = f" [UI CHANGED -> '{(new_title or win_title)[:65]}']"
+                    else:
+                        nav = ""
                     _record(step, f"[Vision] {out}{nav}")
             elif act in ("click", "right_click"):
                 el = by_id.get(_safe_int(decision.get("id")))
@@ -997,8 +1087,16 @@ def run_lane4_task(goal: str, max_steps: int = 8, model: str | None = None, use_
                     return out
                 if OPENER_BTN_RE.match(lbl_low):
                     opened_modals.add(lbl_low)
-                new_title = _wait_for_ui_change(win_title, prev_uia_labels, max_wait=1.4)
-                nav = f" [PAGE CHANGED -> '{new_title[:65]}']" if (new_title and new_title != win_title) else ""
+                new_title, ui_shifted = _wait_for_ui_change(win_title, prev_uia_labels, max_wait=2.2, include_shift=True)
+                if new_title and new_title != win_title:
+                    nav = f" [PAGE CHANGED -> '{new_title[:65]}']"
+                    if is_oneshot_goal:
+                        nav_done = True
+                        nav += " — single-target goal navigated; return 'done' immediately unless an error dialog is visible."
+                elif ui_shifted:
+                    nav = f" [UI CHANGED -> '{(new_title or win_title)[:65]}']"
+                else:
+                    nav = ""
                 _record(step, f"{out}{nav}")
             elif act == "type":
                 el = by_id.get(_safe_int(decision.get("id")))

@@ -1,9 +1,12 @@
 # dbms_sandbox/test_intent_wall.py
 import os
 import json
-from intent_wall import IntentWall, LOCAL_DATA_ROOT
+import shutil
+import tempfile
+from intent_wall import IntentWall
 
-DB = os.path.join(LOCAL_DATA_ROOT, "data", "_wall_test.sqlite3")
+_TMP = tempfile.mkdtemp(prefix="jarvis_wall_test_")
+DB = os.path.join(_TMP, "_wall_test.sqlite3")
 
 
 def _clean_db():
@@ -73,7 +76,7 @@ def test_2_error_hidden_and_retried_on_attempt_2():
 
     res = wall.run_job(job["id"], flaky_spark, on_status=notices.append)
     assert res["status"] == "DONE"
-    assert len(notices) == 1 and "taking more than expected" in notices[0].lower()
+    assert len(notices) == 1 and "hit a snag" in notices[0].lower()
     assert "failed" not in notices[0].lower()
     # Step 1 ran twice (with error hint on attempt 2) BEFORE Step 2 ever ran
     assert call_log[0][:2] == (1, 1)
@@ -142,26 +145,33 @@ def test_5_planner_fallback_chain_and_fast_path():
     def dead_cloud(_):
         raise ConnectionError("Offline")
 
+    def ok_cloud(_):
+        return json.dumps([{"step": 1, "task": "Clean cloud plan", "route": "os", "depends_on": None}])
+
     def local_ok(_):
-        return json.dumps([{"step": 1, "task": "Clean local plan", "depends_on": None}])
+        return json.dumps([{"step": 1, "task": "Clean local plan", "route": "os", "depends_on": None}])
+
+    wall_cloud = IntentWall(db_path=DB, cloud_planner_fn=ok_cloud, local_planner_fn=local_ok, use_cloud=True)
+    j_cloud = wall_cloud.submit("open notepad")
+    assert j_cloud["planner_source"] == "cloud"
 
     wall = IntentWall(db_path=DB, cloud_planner_fn=dead_cloud, local_planner_fn=local_ok, use_cloud=True)
-    j_fast = wall.submit("open notepad")
-    assert j_fast["planner_source"] == "fast_path"
-
     j_local = wall.submit("open notepad, wait no, open calculator instead")
     assert j_local["planner_source"] == "local_spark"
 
     wall_raw = IntentWall(db_path=DB, cloud_planner_fn=dead_cloud, local_planner_fn=dead_cloud, use_cloud=True)
     j_raw = wall_raw.submit("open notepad and calculator")
     assert j_raw["planner_source"] == "raw_fallback" and len(j_raw["steps"]) == 1
-    print("✅ Test 5 passed: Fast-path + Cloud -> Local Spark -> Raw fallback chain")
+    print("✅ Test 5 passed: Cloud -> Local Spark -> Raw fallback chain")
 
 
 if __name__ == "__main__":
-    test_1_mom_example_pause_resume_and_strict_order()
-    test_2_error_hidden_and_retried_on_attempt_2()
-    test_3_double_failure_blocks_downstream_failsafe()
-    test_4_crash_recovery_never_forgets()
-    test_5_planner_fallback_chain_and_fast_path()
-    print("\n🎉 ALL INTENT WALL TESTS PASSED (5/5)!")
+    try:
+        test_1_mom_example_pause_resume_and_strict_order()
+        test_2_error_hidden_and_retried_on_attempt_2()
+        test_3_double_failure_blocks_downstream_failsafe()
+        test_4_crash_recovery_never_forgets()
+        test_5_planner_fallback_chain_and_fast_path()
+        print("\n🎉 ALL INTENT WALL TESTS PASSED (5/5)!")
+    finally:
+        shutil.rmtree(_TMP, ignore_errors=True)

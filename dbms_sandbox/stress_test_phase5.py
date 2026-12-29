@@ -11,27 +11,30 @@ Tests:
 import os
 import json
 import shutil
+import tempfile
 
-from db_engine import LOCAL_DATA_ROOT
 from jarvis_memory_hub import JarvisMemoryHub
 
-TEST_DB = os.path.join(LOCAL_DATA_ROOT, "data", "_phase5_stress_test.sqlite3")
-TEST_BACKUP_DIR = os.path.join(LOCAL_DATA_ROOT, "backups", "_phase5_stress_backups")
-TEST_ID_DIR = os.path.join(LOCAL_DATA_ROOT, "_phase5_identity_test")
+_TMP_ROOT = tempfile.mkdtemp(prefix="jarvis_phase5_")
+TEST_DB = os.path.join(_TMP_ROOT, "_phase5_stress_test.sqlite3")
+TEST_BACKUP_DIR = os.path.join(_TMP_ROOT, "backups")
+TEST_ID_DIR = os.path.join(_TMP_ROOT, "identity")
 
 
 def _cleanup():
-    for suffix in ("", "-wal", "-shm"):
-        p = TEST_DB + suffix
-        if os.path.exists(p):
-            os.remove(p)
-    for d in (TEST_BACKUP_DIR, TEST_ID_DIR):
-        if os.path.isdir(d):
-            shutil.rmtree(d, ignore_errors=True)
+    shutil.rmtree(_TMP_ROOT, ignore_errors=True)
 
 
 def run_stress_tests():
+    try:
+        _run_stress_tests_inner()
+    finally:
+        _cleanup()
+
+
+def _run_stress_tests_inner():
     _cleanup()
+    os.makedirs(os.path.dirname(TEST_DB), exist_ok=True)
     passed = 0
     total = 5
 
@@ -153,7 +156,7 @@ def run_stress_tests():
         forget_ok = ("deleted" in f_out) and ("(No matching active memories)" in post_search)
 
     t4_ok = (
-        "stored" in add_out
+        ("SUCCESS" in add_out or "stored" in add_out)
         and "• [" in search_out
         and "Jarvis_Files" in search_out
         and "Online WAL Backup Complete (OK)" in backup_out
@@ -200,6 +203,7 @@ def run_stress_tests():
     print("=" * 78)
     print(f"FINAL SCORE: {passed}/{total} PASSED")
     print("=" * 78)
+    assert passed == total, f"Phase 5 stress test failures: {passed}/{total}"
 
 
 if __name__ == "__main__":

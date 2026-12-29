@@ -5,6 +5,8 @@ Uses the existing `schedules` table (001_initial.sql) for one-time & daily remin
 """
 import re
 import json
+import math
+import time
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
@@ -59,11 +61,13 @@ def compute_next_run(
 ) -> tuple[datetime, dict]:
     now = (now_ist or datetime.now(IST)).astimezone(IST)
     stype = (schedule_type or "once").strip().lower()
+    if stype not in ("once", "daily"):
+        raise ValueError(f"Unsupported schedule_type '{schedule_type}'; use 'once' or 'daily'.")
 
     if stype == "once" and in_minutes is not None:
         mins = float(in_minutes)
-        if mins <= 0:
-            raise ValueError("in_minutes must be > 0.")
+        if not math.isfinite(mins) or mins <= 0:
+            raise ValueError("in_minutes must be a finite number > 0.")
         nxt = now + timedelta(minutes=mins)
         return nxt, {"type": "once", "in_minutes": mins}
 
@@ -150,14 +154,15 @@ class ScheduleManager:
         except sqlite3.Error as e:
             return {"ok": False, "error": str(e)}
 
-    def list_schedules(self, include_disabled: bool = False) -> list[dict]:
+    def list_schedules(self, include_disabled: bool = False, limit: int = 30) -> list[dict]:
         if not self.switchboard.is_enabled("ENABLE_DB_PERSISTENCE"):
             return []
         where = "" if include_disabled else "WHERE enabled = 1"
         try:
             with self.db.connect() as conn:
                 rows = conn.execute(
-                    f"SELECT * FROM schedules {where} ORDER BY next_run_at ASC LIMIT 30"
+                    f"SELECT * FROM schedules {where} ORDER BY next_run_at ASC LIMIT ?",
+                    (max(1, int(limit)),),
                 ).fetchall()
         except sqlite3.Error:
             return []
@@ -187,7 +192,7 @@ class ScheduleManager:
         if not q:
             return {"ok": False, "error": "Specify a schedule ID or keyword."}
 
-        active = self.list_schedules(include_disabled=False)
+        active = self.list_schedules(include_disabled=False, limit=500)
         matches = (
             [s for s in active if s["id"] == q]
             if q.startswith("sch_")
@@ -289,11 +294,15 @@ class ScheduleManager:
         self._stop_event.clear()
 
         def _loop():
+            last_warn_ts = 0.0
             while not self._stop_event.is_set():
                 try:
                     self.check_due_once()
-                except Exception:
-                    pass
+                except Exception as e:
+                    now = time.monotonic()
+                    if (now - last_warn_ts) >= 60.0:
+                        last_warn_ts = now
+                        print(f"⚠️  [Scheduler Warning] {e}")
                 self._stop_event.wait(timeout=poll_sec)
 
         self._thread = threading.Thread(target=_loop, daemon=True, name="JarvisScheduler")

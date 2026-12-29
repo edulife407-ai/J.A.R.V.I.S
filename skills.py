@@ -62,12 +62,31 @@ kb = KeyboardController()
 mouse = MouseController()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MEMORY_FILE = os.path.join(BASE_DIR, "memory.json")
-SCHEDULES_FILE = os.path.join(BASE_DIR, "schedules.json")
+RUNTIME_DIR = (
+    r"D:\Jarvis_Files\runtime"
+    if os.path.isdir(r"D:\Jarvis_Files")
+    else os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Jarvis", "runtime")
+)
 INSTRUCTIONS_FILE = os.path.join(BASE_DIR, "instructions.md")
-WORKSPACE_FILE = os.path.join(BASE_DIR, "workspace.md")
-DB_FILE = os.path.join(BASE_DIR, "jarvis_core.db")
-CONFIRM_FILE = os.path.join(BASE_DIR, "pending_confirmation.json")
+
+
+def _runtime_path(filename: str) -> str:
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    dst = os.path.join(RUNTIME_DIR, filename)
+    src = os.path.join(BASE_DIR, filename)
+    if not os.path.exists(dst) and os.path.exists(src):
+        try:
+            shutil.copy2(src, dst)
+        except Exception:
+            pass
+    return dst
+
+
+MEMORY_FILE = _runtime_path("memory.json")
+SCHEDULES_FILE = _runtime_path("schedules.json")
+WORKSPACE_FILE = _runtime_path("workspace.md")
+DB_FILE = _runtime_path("jarvis_core.db")
+CONFIRM_FILE = _runtime_path("pending_confirmation.json")
 
 CDP_PORT = 9222
 CDP_BASE_URL = f"http://127.0.0.1:{CDP_PORT}"
@@ -258,7 +277,9 @@ SYSTEM_URI_MAP = {
 }
 
 DANGEROUS_CMD_PATTERN = re.compile(
-    r"\b(?:rm|del|erase|rmdir|rd|remove-item|format|diskpart|shutdown|restart-computer|reg\s+delete|taskkill)\b",
+    r"\b(?:rm|ri|del|erase|rmdir|rd|remove-item|stop-process|kill|set-content|clear-content|"
+    r"iex|invoke-expression|format|diskpart|shutdown|restart-computer|bcdedit|cipher|"
+    r"reg\s+(?:delete|add)|sc\s+delete|net\s+user|taskkill|wmic\b.*\bdelete)\b",
     flags=re.I,
 )
 
@@ -266,6 +287,8 @@ WINDOW_LAYOUT_ACTIONS = {
     "minimize", "maximize", "restore", "snap_left", "snap_right",
     "show_desktop", "close_window", "switch_window", "task_view",
     "next_desktop", "prev_desktop", "new_desktop", "close_desktop",
+    "fullscreen", "theater_mode", "next_video",
+    "captions", "restart", "seek", "set_speed", "speed_up", "speed_down", "play_nth_video",
 }
 
 # =====================================================================
@@ -276,7 +299,7 @@ OS_TOOLS = [
         "type": "function",
         "function": {
             "name": "app_control",
-            "description": "Open, focus, or close ANY installed Windows app (e.g., Spotify, Android Studio, Terminal, Brave, VS Code) or open/switch to a website URL.",
+            "description": "Open, focus (bring an already-open app window like Brave or Spotify to the foreground), or close ANY installed Windows app, or open/switch to a website URL. ALWAYS use app_control(action='open') to focus an app/browser window.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -312,10 +335,11 @@ OS_TOOLS = [
                     "action": {
                         "type": "string",
                         "enum": [
-                            "switch_tab", "new_tab", "next_tab", "prev_tab",
+                            "switch_tab", "new_tab", "reopen_tab", "next_tab", "prev_tab",
                             "close_tab", "close_prev_tab", "close_next_tab",
                             "close_other_tabs", "close_named_tab",
                             "go_back", "go_forward", "refresh",
+                            "zoom_in", "zoom_out", "zoom_reset",
                         ],
                     },
                     "target": {"type": "string", "description": "Tab keyword to switch to, close, or keep."},
@@ -329,10 +353,14 @@ OS_TOOLS = [
         "type": "function",
         "function": {
             "name": "window_layout",
-            "description": "Arrange windows or virtual desktops (minimize, maximize, restore, snap left/right, show desktop, close/switch window).",
+            "description": "Arrange windows, YouTube player controls (fullscreen, theater_mode, next_video, captions, restart, seek, set_speed, speed_up, speed_down, play_nth_video), or virtual desktops. Use 'task_view' ONLY when the user explicitly asks to open Windows Task View — NEVER to focus Brave or another app.",
             "parameters": {
                 "type": "object",
-                "properties": {"action": {"type": "string", "enum": sorted(WINDOW_LAYOUT_ACTIONS)}},
+                "properties": {
+                    "action": {"type": "string", "enum": sorted(WINDOW_LAYOUT_ACTIONS)},
+                    "value": {"type": "number", "description": "Optional rate for set_speed (0.25-3.0), seconds for seek, or 1-based index for play_nth_video."},
+                    "restart": {"type": "boolean", "description": "Optional: restart video from 0s after play_nth_video."},
+                },
                 "required": ["action"],
             },
         },
@@ -1219,30 +1247,67 @@ def manage_sqlite_tracker(args: dict) -> str:
         cur = conn.cursor()
         if "exam" in category:
             if action in ("complete", "done", "delete", "remove"):
-                cur.execute("UPDATE exams SET status = 'DONE' WHERE LOWER(exam_name) LIKE ?", (f"%{title.lower()}%",))
+                cur.execute("SELECT id, exam_name, exam_date FROM exams WHERE LOWER(exam_name) LIKE ? AND status != 'DONE'", (f"%{title.lower()}%",))
+                rows = cur.fetchall()
+                if not rows:
+                    conn.close()
+                    return f"NOT_FOUND: No active exam matched '{title}'."
+                if len(rows) > 1:
+                    exact = [r for r in rows if r[1].strip().lower() == title.lower()]
+                    if len(exact) == 1:
+                        rows = exact
+                    else:
+                        conn.close()
+                        opts = "; ".join(f"[{r[0]}] {r[1]} ({r[2]})" for r in rows[:4])
+                        return f"MULTIPLE_MATCHES: Found multiple exams matching '{title}' ({opts}). Specify which one."
+                cur.execute("UPDATE exams SET status = 'DONE' WHERE id = ?", (rows[0][0],))
                 conn.commit()
                 conn.close()
-                return f"Marked exam '{title}' as done."
+                return f"Marked exam '{rows[0][1]}' as done."
             cur.execute("INSERT INTO exams (exam_name, exam_date, notes, status) VALUES (?, ?, ?, 'UPCOMING')", (title or subject_or_proj, date_or_status or "TBD", str(args.get("notes", ""))))
             conn.commit()
             conn.close()
             return f"Logged exam '{title or subject_or_proj}' ({date_or_status or 'TBD'})."
         if any(k in category for k in ("syllabus", "study", "chapter")):
             st = "COMPLETED" if (action in ("complete", "done", "finish") or "complete" in date_or_status.lower()) else "PENDING"
-            cur.execute("SELECT id FROM syllabus WHERE LOWER(chapter) LIKE ?", (f"%{title.lower()}%",))
-            ex = cur.fetchone()
-            if ex:
-                cur.execute("UPDATE syllabus SET status = ?, updated_at = ? WHERE id = ?", (st, now_str, ex[0]))
+            cur.execute("SELECT id, subject, chapter FROM syllabus WHERE LOWER(chapter) LIKE ?", (f"%{title.lower()}%",))
+            rows = cur.fetchall()
+            if len(rows) > 1:
+                narrowed = [r for r in rows if subject_or_proj.lower() in r[1].lower()] if subject_or_proj and subject_or_proj.lower() != "general" else rows
+                if len(narrowed) == 1:
+                    rows = narrowed
+                else:
+                    exact = [r for r in narrowed if r[2].strip().lower() == title.lower()]
+                    if len(exact) == 1:
+                        rows = exact
+                    else:
+                        conn.close()
+                        opts = "; ".join(f"[{r[1]}] {r[2]}" for r in rows[:4])
+                        return f"MULTIPLE_MATCHES: Multiple syllabus chapters matched '{title}' ({opts}). Specify subject or exact name."
+            if rows:
+                cur.execute("UPDATE syllabus SET status = ?, updated_at = ? WHERE id = ?", (st, now_str, rows[0][0]))
             else:
                 cur.execute("INSERT INTO syllabus (subject, chapter, status, updated_at) VALUES (?, ?, ?, ?)", (subject_or_proj, title, st, now_str))
             conn.commit()
             conn.close()
             return f"Syllabus updated — {subject_or_proj}: '{title}' -> {st}."
         st = "DONE" if (action in ("complete", "done", "finish") or "done" in date_or_status.lower()) else "TODO"
-        cur.execute("SELECT id FROM projects WHERE LOWER(task) LIKE ?", (f"%{title.lower()}%",))
-        ex = cur.fetchone()
-        if ex:
-            cur.execute("UPDATE projects SET status = ?, updated_at = ? WHERE id = ?", (st, now_str, ex[0]))
+        cur.execute("SELECT id, project_name, task FROM projects WHERE LOWER(task) LIKE ?", (f"%{title.lower()}%",))
+        rows = cur.fetchall()
+        if len(rows) > 1:
+            narrowed = [r for r in rows if subject_or_proj.lower() in r[1].lower()] if subject_or_proj and subject_or_proj.lower() != "general" else rows
+            if len(narrowed) == 1:
+                rows = narrowed
+            else:
+                exact = [r for r in narrowed if r[2].strip().lower() == title.lower()]
+                if len(exact) == 1:
+                    rows = exact
+                else:
+                    conn.close()
+                    opts = "; ".join(f"[{r[1]}] {r[2]}" for r in rows[:4])
+                    return f"MULTIPLE_MATCHES: Multiple project tasks matched '{title}' ({opts}). Specify project or exact task."
+        if rows:
+            cur.execute("UPDATE projects SET status = ?, updated_at = ? WHERE id = ?", (st, now_str, rows[0][0]))
         else:
             cur.execute("INSERT INTO projects (project_name, task, status, updated_at) VALUES (?, ?, ?, ?)", (subject_or_proj, title, st, now_str))
         conn.commit()
@@ -1360,11 +1425,20 @@ def pop_due_schedules() -> list[str]:
 # =====================================================================
 # 3. CDP ENGINE + 4-STAGE FUZZY TAB MATCHER + BROWSER HELPERS
 # =====================================================================
+_CDP_DOWN_UNTIL = 0.0
+
+
 def _cdp_get_tabs() -> list[dict]:
+    global _CDP_DOWN_UNTIL
+    if time.monotonic() < _CDP_DOWN_UNTIL:
+        return []
     try:
         res = requests.get(f"{CDP_BASE_URL}/json/list", timeout=0.25)
         if res.status_code == 200:
+            _CDP_DOWN_UNTIL = 0.0
             return [t for t in res.json() if t.get("type") == "page"]
+    except requests.RequestException:
+        _CDP_DOWN_UNTIL = time.monotonic() + 10.0
     except Exception:
         pass
     return []
@@ -1386,7 +1460,7 @@ def _cdp_close_tab(tab_id: str) -> bool:
 
 
 
-def _cdp_eval_js(js_expression: str, active_window: str = "", tab_id: str = "") -> str | None:
+def _cdp_eval_js(js_expression: str, active_window: str = "", tab_id: str = "", user_gesture: bool = False) -> str | None:
     tabs = _cdp_get_tabs()
     if not tabs:
         return None
@@ -1400,7 +1474,10 @@ def _cdp_eval_js(js_expression: str, active_window: str = "", tab_id: str = "") 
     try:
         import websocket
         ws = websocket.create_connection(ws_url, timeout=1.5)
-        ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {"expression": js_expression, "returnByValue": True}}))
+        params = {"expression": js_expression, "returnByValue": True}
+        if user_gesture:
+            params["userGesture"] = True
+        ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate", "params": params}))
         raw = ws.recv()
         ws.close()
         return str(json.loads(raw).get("result", {}).get("result", {}).get("value", ""))
@@ -1432,10 +1509,11 @@ def _find_app_windows_from_snapshot(app: str, snapshot: dict | None, app_info: d
     if app_info:
         exe = (app_info.get("exe") or "").lower()
         disp = (app_info.get("name") or "").lower()
+        _IGNORED_WIN_TITLES = ("sandbox_brain", "jarvis live telemetry", "jarvis hud")
         hits = [
             w for w in windows
             if ((exe and w["exe"] == exe) or (disp and disp in w["title"].lower()))
-            and "sandbox_brain" not in w["title"].lower()
+            and not any(ig in w["title"].lower() for ig in _IGNORED_WIN_TITLES)
         ]
         if hits:
             return hits
@@ -1443,7 +1521,7 @@ def _find_app_windows_from_snapshot(app: str, snapshot: dict | None, app_info: d
     return [
         w for w in windows
         if any(kw and (kw in w["title"].lower() or kw in w["exe"].lower()) for kw in kws)
-        and "sandbox_brain" not in w["title"].lower()
+        and not any(ig in w["title"].lower() for ig in ("sandbox_brain", "jarvis live telemetry", "jarvis hud"))
     ]
 
 
@@ -1606,6 +1684,69 @@ def _navigate_in_current_tab(url: str) -> None:
     _paste_text(url, press_enter=True, clear_first=True)
 
 
+_UNSAFE_URL_RE = re.compile(r'[&|;`><\r\n"]')
+
+
+def _validate_http_url(url: str) -> str:
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")) or _UNSAFE_URL_RE.search(u):
+        raise ValueError(f"Blocked invalid or unsafe URL: {u!r}")
+    return u
+
+
+def _resolve_browser_exe(browser_key: str = "") -> tuple[str | None, list[str]]:
+    b = BROWSER_EXE_MAP.get((browser_key or "").strip().lower(), (browser_key or "").strip().lower() or "brave")
+    exe_table = {
+        "brave": ("brave.exe", [
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ]),
+        "chrome": ("chrome.exe", [
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Google\Chrome\Application\chrome.exe"),
+            os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), r"Google\Chrome\Application\chrome.exe"),
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Google\Chrome\Application\chrome.exe"),
+        ]),
+        "msedge": ("msedge.exe", [
+            os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), r"Microsoft\Edge\Application\msedge.exe"),
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Microsoft\Edge\Application\msedge.exe"),
+        ]),
+        "firefox": ("firefox.exe", [
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Mozilla Firefox\firefox.exe"),
+            os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), r"Mozilla Firefox\firefox.exe"),
+        ]),
+    }
+    exe_name, candidates = exe_table.get(b, exe_table["brave"])
+    flags = [] if exe_name == "firefox.exe" else [f"--remote-debugging-port={CDP_PORT}", "--force-renderer-accessibility"]
+    hit = shutil.which(exe_name) or shutil.which(os.path.splitext(exe_name)[0])
+    if hit and os.path.isfile(hit):
+        return hit, flags
+    for reg_root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(reg_root, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}") as k:
+                val, _ = winreg.QueryValueEx(k, "")
+                cand = str(val or "").strip().strip('"')
+                if cand and os.path.isfile(cand):
+                    return cand, flags
+        except Exception:
+            continue
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand, flags
+    return None, flags
+
+
+def _launch_browser_url(url: str, browser_key: str = "") -> None:
+    global _CDP_DOWN_UNTIL
+    safe_url = _validate_http_url(url)
+    _CDP_DOWN_UNTIL = 0.0
+    exe, flags = _resolve_browser_exe(browser_key)
+    if exe:
+        subprocess.Popen([exe, *flags, safe_url], shell=False)
+    else:
+        os.startfile(safe_url)
+
+
 # =====================================================================
 # 4. CORE TOOL IMPLEMENTATIONS
 # =====================================================================
@@ -1635,8 +1776,10 @@ def _exec_app_control(args: dict, snapshot: dict | None = None) -> str:
                 update_memory_state(last_site=site_key)
                 return f"Switched to existing '{switched}' tab."
 
-        launch_cmd = APP_LAUNCH_MAP.get(preferred_browser, APP_LAUNCH_MAP["brave"])
-        subprocess.Popen(f'start "" {launch_cmd} "{url}"', shell=True)
+        try:
+            _launch_browser_url(url, preferred_browser)
+        except ValueError as e:
+            return f"ERROR: {e}"
         update_memory_state(last_site=site_key)
         return f"Opened {url}."
 
@@ -1646,6 +1789,11 @@ def _exec_app_control(args: dict, snapshot: dict | None = None) -> str:
             w = matched_wins[0]
             _focus_hwnd(w["hwnd"])
             return f"{'Restored and focused' if w.get('is_minimized') else 'Switched to'} '{w['title']}' ({w['exe']})."
+        if app in BROWSER_EXE_MAP:
+            exe, flags = _resolve_browser_exe(app)
+            if exe:
+                subprocess.Popen([exe, *flags], shell=False)
+                return f"Launched '{app}'."
         cmd = APP_LAUNCH_MAP.get(app)
         if cmd:
             if cmd.startswith("ms-") or cmd.endswith(":"):
@@ -1716,19 +1864,127 @@ def _exec_window_layout(args: dict, snapshot: dict | None = None) -> str:
             hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
         except Exception:
             hwnd = 0
-    if action in ("fullscreen", "theater_mode", "next_video"):
-        fg_title = str(((snapshot or {}).get("active_window") or {}).get("title") or "").lower()
-        if not any(k in fg_title for k in ("brave", "chrome", "edge", "firefox", "youtube", "vlc")):
-            _ensure_browser_foreground(snapshot)
+    yt_player_actions = ("fullscreen", "theater_mode", "next_video", "captions", "restart", "seek", "set_speed", "speed_up", "speed_down", "play_nth_video")
+    if action in yt_player_actions:
+        def _focus_media_for_keys() -> bool:
+            fg_title = str(((snapshot or {}).get("active_window") or {}).get("title") or "").lower()
+            if any(k in fg_title for k in ("brave", "chrome", "edge", "firefox", "youtube", "vlc")):
+                return True
+            b_hwnd, _, _ = _ensure_browser_foreground(snapshot)
+            if not b_hwnd:
+                return False
             time.sleep(0.10)
-        if action == "fullscreen":
-            _tap_vk(ord("F"), extended=False)
-            return "Toggled video fullscreen."
-        if action == "theater_mode":
-            _tap_vk(ord("T"), extended=False)
-            return "Toggled theater mode."
-        _send_key_combo(ord("N"), shift=True, extended=False)
-        return "Skipped to next video."
+            return True
+
+        cdp_tabs = _cdp_get_tabs()
+        yt_watch_tab = next((t for t in cdp_tabs if "youtube.com/watch" in (t.get("url") or "").lower()), None)
+        yt_any_tab = yt_watch_tab or next((t for t in cdp_tabs if "youtube.com" in (t.get("url") or "").lower()), None)
+
+        if action == "play_nth_video":
+            idx = max(1, min(5, int(args.get("value") or 1)))
+            restart = bool(args.get("restart", False))
+            if yt_any_tab:
+                js = (
+                    "(function(){const all=Array.from(document.querySelectorAll("
+                    "'ytd-search ytd-video-renderer a#video-title, ytd-rich-grid-renderer ytd-rich-item-renderer a#video-title, ytd-video-renderer a#video-title'));"
+                    "const main=all.filter(a=>!a.closest('ytd-watch-next-secondary-results-renderer, #secondary')&&a.offsetParent!==null);"
+                    f"const t=main[{idx - 1}];if(t){{t.scrollIntoView({{block:'center'}});t.click();return 'OK';}}return '';}})();"
+                )
+                if _cdp_eval_js(js, tab_id=yt_any_tab["id"], user_gesture=True) == "OK":
+                    if restart:
+                        time.sleep(0.6)
+                        _cdp_eval_js(
+                            "(function(){const v=document.querySelector('video');if(v){v.currentTime=0;v.play();return 'OK';}return '';})();",
+                            tab_id=yt_any_tab["id"],
+                            user_gesture=True,
+                        )
+                    return f"Opened YouTube video #{idx} via CDP" + (" (restarted)." if restart else ".")
+            from lane4_gui import run_lane4_task
+            goal_str = f"Click video result #{idx} in the center main content"
+            if restart:
+                goal_str += " and restart it from the beginning"
+            return run_lane4_task(goal_str, max_steps=6)
+
+        if action in ("fullscreen", "theater_mode", "next_video", "captions"):
+            selector_map = {
+                "fullscreen": ".ytp-fullscreen-button",
+                "theater_mode": ".ytp-size-button",
+                "next_video": ".ytp-next-button",
+                "captions": ".ytp-subtitles-button",
+            }
+            if yt_watch_tab:
+                js = f"(function(){{const b=document.querySelector('{selector_map[action]}');if(b){{b.click();return 'OK';}}return '';}})();"
+                if _cdp_eval_js(js, tab_id=yt_watch_tab["id"], user_gesture=(action == "fullscreen")) == "OK":
+                    return {
+                        "fullscreen": "Toggled video fullscreen (CDP).",
+                        "theater_mode": "Toggled theater mode (CDP).",
+                        "next_video": "Skipped to next video (CDP).",
+                        "captions": "Toggled captions (CDP).",
+                    }[action]
+            if not _focus_media_for_keys():
+                return "ERROR: No active browser or media window to control video playback."
+            if action == "fullscreen":
+                _tap_vk(ord("F"), extended=False)
+                return "Toggled video fullscreen."
+            if action == "theater_mode":
+                _tap_vk(ord("T"), extended=False)
+                return "Toggled theater mode."
+            if action == "captions":
+                _tap_vk(ord("C"), extended=False)
+                return "Toggled video captions."
+            _send_key_combo(ord("N"), shift=True, extended=False)
+            return "Skipped to next video."
+
+        if action == "restart":
+            if yt_watch_tab and _cdp_eval_js(
+                "(function(){const v=document.querySelector('video');if(v){v.currentTime=0;v.play();return 'OK';}return '';})();",
+                tab_id=yt_watch_tab["id"],
+                user_gesture=True,
+            ) == "OK":
+                return "Restarted video from beginning (CDP)."
+            if not _focus_media_for_keys():
+                return "ERROR: No active browser or media window to restart video."
+            _tap_vk(ord("0"), extended=False)
+            return "Restarted video from beginning."
+
+        if action == "seek":
+            delta = float(args.get("value") if args.get("value") is not None else 10.0)
+            if yt_watch_tab and _cdp_eval_js(
+                f"(function(){{const v=document.querySelector('video');if(v){{v.currentTime=Math.max(0,v.currentTime+({delta}));return 'OK';}}return '';}})();",
+                tab_id=yt_watch_tab["id"],
+                user_gesture=True,
+            ) == "OK":
+                return f"Seeked video {delta:+.0f}s (CDP)."
+            if not _focus_media_for_keys():
+                return "ERROR: No active browser or media window to seek video."
+            steps = max(1, min(6, round(abs(delta) / 10.0)))
+            vk_seek = ord("L") if delta >= 0 else ord("J")
+            for _ in range(steps):
+                _tap_vk(vk_seek, extended=False)
+                time.sleep(0.03)
+            return f"Seeked video {delta:+.0f}s."
+
+        if action in ("set_speed", "speed_up", "speed_down"):
+            if action == "set_speed":
+                rate = max(0.25, min(3.0, float(args.get("value") or 1.0)))
+                js_sp = f"(function(){{const v=document.querySelector('video');if(v){{v.playbackRate={rate};return String(v.playbackRate);}}return '';}})();"
+            elif action == "speed_up":
+                js_sp = "(function(){const v=document.querySelector('video');if(v){v.playbackRate=Math.min(3.0,Math.round((v.playbackRate+0.25)*100)/100);return String(v.playbackRate);}return '';})();"
+            else:
+                js_sp = "(function(){const v=document.querySelector('video');if(v){v.playbackRate=Math.max(0.25,Math.round((v.playbackRate-0.25)*100)/100);return String(v.playbackRate);}return '';})();"
+            if yt_watch_tab:
+                res_rate = _cdp_eval_js(js_sp, tab_id=yt_watch_tab["id"], user_gesture=True)
+                if res_rate:
+                    return f"Set video speed to {res_rate}x (CDP)."
+            if not _focus_media_for_keys():
+                return "ERROR: No active browser or media window to change speed."
+            if action == "speed_up":
+                _send_key_combo(0xBE, shift=True, extended=False)  # Shift + >
+                return "Increased playback speed."
+            if action == "speed_down":
+                _send_key_combo(0xBC, shift=True, extended=False)  # Shift + <
+                return "Decreased playback speed."
+            return "ERROR: Exact playback rate requires Brave/Chrome CDP (try speed up / slow down)."
     if action in show_map:
         if not hwnd:
             return "No active window."
@@ -1774,6 +2030,18 @@ def _exec_browser_tab_control(args: dict, snapshot: dict | None = None) -> str:
     if action == "new_tab":
         _send_ctrl_shortcut("t")
         return "Opened new tab."
+    if action == "reopen_tab":
+        _send_ctrl_shortcut("t", shift=True)
+        return "Reopened last closed tab."
+    if action == "zoom_in":
+        _send_key_combo(0xBB, ctrl=True, extended=False)
+        return "Zoomed browser in."
+    if action == "zoom_out":
+        _send_key_combo(0xBD, ctrl=True, extended=False)
+        return "Zoomed browser out."
+    if action == "zoom_reset":
+        _send_key_combo(ord("0"), ctrl=True, extended=False)
+        return "Reset browser zoom."
     if action in ("go_back", "back"):
         _send_key_combo(VK_LEFT, alt=True, extended=True)
         return "Navigated back."
@@ -1898,8 +2166,7 @@ def _exec_youtube_search(args: dict, snapshot: dict | None = None) -> str:
             _navigate_in_current_tab(url)
             msg = f"Searched YouTube in existing '{switched}' tab for '{query}'."
         else:
-            launch_cmd = APP_LAUNCH_MAP.get(browser, APP_LAUNCH_MAP["brave"])
-            subprocess.Popen(f'start "" {launch_cmd} "{url}"', shell=True)
+            _launch_browser_url(url, browser)
             msg = f"Opened YouTube search for '{query}'."
 
     update_memory_state(last_site="youtube")
@@ -1920,8 +2187,7 @@ def _exec_google_search(args: dict, snapshot: dict | None = None) -> str:
     if switched:
         _navigate_in_current_tab(url)
         return f"Searched Google in existing tab for '{query}'."
-    launch_cmd = APP_LAUNCH_MAP.get(browser, APP_LAUNCH_MAP["brave"])
-    subprocess.Popen(f'start "" {launch_cmd} "{url}"', shell=True)
+    _launch_browser_url(url, browser)
     return f"Opened Google search for '{query}'."
 
 
@@ -1961,7 +2227,7 @@ def _exec_gmail_compose(args: dict) -> str:
             return f"ERROR: Gmail SMTP failed ({e}). Check GMAIL_USER/GMAIL_APP_PASSWORD in .env."
 
     url = "https://mail.google.com/mail/?" + urllib.parse.urlencode({"view": "cm", "fs": "1", "to": to, "su": subject, "body": body})
-    subprocess.Popen(f'start "" {APP_LAUNCH_MAP["brave"]} "{url}"', shell=True)
+    _launch_browser_url(url, "brave")
     if not auto_send:
         return f"Opened pre-filled Gmail draft to {to}."
 
@@ -1987,17 +2253,46 @@ def fetch_live_web_snippets(query: str) -> str:
     q = (query or "").strip()
     if not q:
         return "ERROR: Empty web_search query."
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    html_status = None
     try:
         url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote_plus(q)}"
-        res = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}, timeout=3.5)
+        res = requests.get(url, headers=headers, timeout=4.0)
+        html_status = res.status_code
         if res.status_code == 200:
-            snips = re.findall(r'class="result__snippet[^>]*>(.*?)</a>', res.text, flags=re.S)
+            snips = re.findall(r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>', res.text, flags=re.S)
             clean = [re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", s)).strip() for s in snips[:4]]
             clean = [c for c in clean if c]
             if clean:
                 return " | ".join(clean)[:1100]
     except Exception as e:
-        return f"ERROR: Silent web_search failed: {e}"
+        html_status = f"ERR:{e}"
+
+    try:
+        api_url = f"https://api.duckduckgo.com/?q={urllib.parse.quote_plus(q)}&format=json&no_html=1&skip_disambig=1"
+        jr = requests.get(api_url, headers=headers, timeout=3.5)
+        if jr.status_code == 200:
+            data = jr.json()
+            parts = []
+            for k in ("Answer", "AbstractText", "Definition"):
+                val = str(data.get(k) or "").strip()
+                if val:
+                    parts.append(val)
+            for rt in (data.get("RelatedTopics") or [])[:3]:
+                if isinstance(rt, dict) and rt.get("Text"):
+                    parts.append(str(rt["Text"]).strip())
+            if parts:
+                return " | ".join(parts)[:1100]
+    except Exception as e:
+        if isinstance(html_status, str) and html_status.startswith("ERR:"):
+            return f"ERROR: Silent web_search failed: {e}"
+
+    if html_status not in (None, 200):
+        return f"NOT_FOUND: No live web snippets returned (HTTP {html_status})."
     return "NOT_FOUND: No live web snippets returned."
 
 

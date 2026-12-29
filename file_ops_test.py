@@ -87,6 +87,10 @@ def _get_protected_roots() -> set[str]:
 PROTECTED_EXACT_ROOTS = _get_protected_roots()
 
 
+_PROTECTED_SERVER_DIR = os.path.abspath(BASE_DIR).lower().rstrip("\\")
+_PROTECTED_SENSITIVE_EXTS = {".env", ".py", ".bat", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm", ".db"}
+
+
 def _check_safe_path(path: str, allow_protected_read: bool = False) -> str | None:
     if not path:
         return "ERROR: Empty path."
@@ -99,6 +103,12 @@ def _check_safe_path(path: str, allow_protected_read: bool = False) -> str | Non
         for pref in PROTECTED_PREFIXES:
             if low == pref or low.startswith(pref + "\\"):
                 return f"ERROR: SAFETY_BLOCK — Refused to modify protected Windows directory '{abs_p}'."
+        if low == _PROTECTED_SERVER_DIR or low.startswith(_PROTECTED_SERVER_DIR + "\\"):
+            return f"ERROR: SAFETY_BLOCK — Refused to modify protected JARVIS code folder '{abs_p}'."
+        base = os.path.basename(low)
+        _, ext = os.path.splitext(base)
+        if base == ".env" or base.startswith(".env.") or ext in _PROTECTED_SENSITIVE_EXTS or base.endswith((".sqlite3-wal", ".sqlite3-shm")):
+            return f"ERROR: SAFETY_BLOCK — Refused to modify sensitive code, database, or environment file '{abs_p}'."
     return None
 
 

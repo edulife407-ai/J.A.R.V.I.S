@@ -6,15 +6,18 @@ PLUG-AND-PLAY DETACHABLE VOICE MODULE FOR JARVIS (UNIFIED V6.4)
 - Aligned NUM_CTX=3584 with jarvis.py / lane4_gui.py so Spark keeps Ollama's KV cache warm
 """
 import os
+import io
 import re
 import sys
 import time
 import json
+import wave
 import queue
 import random
 import hashlib
 import urllib.request
 import asyncio
+import shutil
 import tempfile
 import threading
 from collections import deque
@@ -29,12 +32,17 @@ os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
 import pygame
 import edge_tts
 import onnxruntime as ort
-from faster_whisper import WhisperModel
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LEGACY_LOADING_CACHE_DIR = os.path.join(BASE_DIR, "loading_voice_cache")
+RUNTIME_DIR = (
+    r"D:\Jarvis_Files\runtime"
+    if os.path.isdir(r"D:\Jarvis_Files")
+    else os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Jarvis", "runtime")
+)
 VOICEPRINT_FILE = os.path.join(BASE_DIR, "master_voiceprint_v4_neural.npz")
 ONNX_MODEL_PATH = os.path.join(BASE_DIR, "wespeaker_en_voxceleb_resnet34.onnx")
-LOADING_CACHE_DIR = os.path.join(BASE_DIR, "loading_voice_cache")
+LOADING_CACHE_DIR = os.path.join(RUNTIME_DIR, "voice_cache")
 OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 DEFAULT_OLLAMA_MODEL = "SparkLLM/Spark-X2.6-4B:q4_k_m"
 NUM_CTX = 3584  # Match sandbox_brain.py / lane4_gui.py to prevent Ollama KV-cache evictions
@@ -51,8 +59,11 @@ BLOCK_SIZE = int(SAMPLE_RATE * BLOCK_DURATION)
 INDIAN_ACCENT_PROMPT = (
     "Jarvis, Brave, Chrome, Edge, Spotify, Gmail, Gemini, YouTube, Amazon, Flipkart, Myntra, "
     "Notepad, Calculator, VS Code, Android Studio, Terminal, Bluetooth, Wi-Fi, brightness, dark mode, "
-    "Liked Songs, queue, playlist, Physics Wallah, PW, JEE, ESP32, kurta, AQI, Delhi, Kolkata, "
-    "weather, temperature, time, date, squared, plus, minus, integral, tan x, sin x."
+    "Liked Songs, queue, playlist, Physics Wallah, PW, Eduniti, JEE, ESP32, kurta, AQI, Delhi, Kolkata, "
+    "weather, temperature, time, date, squared, plus, minus, integral, tan x, sin x, "
+    "Lenz's law, Faraday, Gauss's law, Kirchhoff, Coulomb, torque, thermodynamics, entropy, enthalpy, "
+    "oscillatory, harmonic, wavelength, refractive, molarity, hybridization, isomerism, "
+    "differentiation, integration, determinant, eigenvalues, parabola, hyperbola."
 )
 
 WAKE_WORD_PATTERNS = [
@@ -117,7 +128,20 @@ def humanize_text_for_speech(text: str) -> str:
     )
     t = re.sub(r"^\[LOADING\]\s*", "", t, flags=re.I)
     t = re.sub(r"^(?:Jarvis says|SUCCESS|ERROR|CONFIRMATION_REQUIRED|STOPPED):\s*", "", t, flags=re.I)
+    # Strip raw URLs and markdown links before TTS speaks them aloud
+    t = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", t, flags=re.I)
+    t = re.sub(r"\bhttps?://\S+", "", t, flags=re.I)
+    # Convert basic LaTeX/math notation into spoken English
+    t = re.sub(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}", r"\1 over \2", t)
+    t = re.sub(r"\\sqrt\s*\{([^{}]+)\}", r"square root of \1", t)
+    t = re.sub(r"\\(?:times|cdot)\b", " times ", t)
+    t = re.sub(r"\\(?:left|right|text|mathrm|mathbf)\b", "", t)
+    t = re.sub(r"\^2\b|\^\s*\{2\}", " squared", t)
+    t = re.sub(r"\^3\b|\^\s*\{3\}", " cubed", t)
+    t = re.sub(r"\$\$([^$]+)\$\$|\$([^$\n]+)\$", lambda m: (m.group(1) or m.group(2) or ""), t)
+    t = re.sub(r"\$(?![0-9])", "", t)
     t = re.sub(r"[*_`#~>]+", "", t)
+    t = re.sub(r"\s+([,.;:!?])", r"\1", t)
     t = re.sub(r"\.\s*,", ",", t)
     t = re.sub(r"\.{2,}", ".", t)
     t = re.sub(r"\s+", " ", t)
@@ -190,6 +214,73 @@ def apply_emotional_dsp_to_mp3(mp3_path: str, dsp_mode: str) -> str:
         return wav_path
     except Exception:
         return mp3_path
+
+
+def _load_env_key(var_name: str) -> str:
+    key = (os.getenv(var_name) or "").strip()
+    if key:
+        return key
+    prefix = f"{var_name}="
+    env_path = os.path.join(BASE_DIR, ".env")
+    if os.path.isfile(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    s = line.strip()
+                    if s.startswith(prefix):
+                        return s.split("=", 1)[1].strip().strip("\"'")
+        except OSError:
+            pass
+    return ""
+
+
+def prepare_speech_wav(
+    raw_audio_np: np.ndarray,
+    noise_floor: float = 0.002,
+    min_voiced_sec: float = 0.35,
+) -> tuple[bytes, np.ndarray, float] | None:
+    """Trims leading/trailing silence, drops short/noisy blips, and encodes 16kHz mono PCM WAV."""
+    if raw_audio_np is None:
+        return None
+    arr = np.asarray(raw_audio_np, dtype=np.float32).ravel()
+    if len(arr) < int(SAMPLE_RATE * 0.14):
+        return None
+
+    # Center using median so a brief asymmetric click/DC bump does not shift silent frames
+    centered = arr - float(np.median(arr))
+    win_size = 320  # 20 ms at 16 kHz
+    n_w = len(centered) // win_size
+    if n_w < 4:
+        return None
+    wins = centered[: n_w * win_size].reshape(n_w, win_size)
+    w_rms = np.sqrt(np.mean(wins ** 2, axis=1))
+
+    voiced_thresh = max(float(noise_floor) * 1.8, 0.0045)
+    active_idx = np.where(w_rms > voiced_thresh)[0]
+    voiced_sec = float(len(active_idx) * (win_size / SAMPLE_RATE))
+    clip_rms = float(np.sqrt(np.mean(centered ** 2)))
+    clip_peak = float(np.max(np.abs(centered)))
+    if (
+        len(active_idx) == 0
+        or voiced_sec < min_voiced_sec
+        or clip_rms < max(float(noise_floor) * 1.35, 0.0030)
+        or clip_peak < max(float(noise_floor) * 3.0, 0.012)
+    ):
+        return None
+
+    start_sample = max(0, (int(active_idx[0]) - 1) * win_size)
+    end_sample = min(len(centered), (int(active_idx[-1]) + 2) * win_size)
+    trimmed = centered[start_sample:end_sample]
+    boosted = trim_and_normalize_speech(trimmed, noise_floor)
+
+    pcm16 = np.clip(boosted * 32767.0, -32767, 32767).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(pcm16.tobytes())
+    return buf.getvalue(), boosted, voiced_sec
 
 
 def trim_and_normalize_speech(audio: np.ndarray, noise_floor: float = 0.002) -> np.ndarray:
@@ -427,11 +518,12 @@ class IndustrialNeuralVoiceGuard:
         echo_sim = float(np.dot(self.tts_echo_embedding, emb)) if self.tts_echo_embedding is not None else 0.0
         return user_sim, echo_sim, emb
 
-    def check_barge_in_fast(self, audio_clip: np.ndarray) -> tuple[bool, float, float]:
+    def check_barge_in_fast(self, audio_clip: np.ndarray, strict: bool = False) -> tuple[bool, float, float]:
         user_sim, echo_sim, _ = self.score_voice(audio_clip)
-        if user_sim < 0.27:
+        min_sim = 0.42 if strict else 0.34
+        if user_sim < min_sim:
             return False, user_sim, echo_sim
-        if user_sim >= (echo_sim + 0.03):
+        if user_sim >= (echo_sim + 0.06):
             return True, user_sim, echo_sim
         return False, user_sim, echo_sim
 
@@ -507,7 +599,9 @@ class JarvisVoiceMouth:
     def play_ui_chime(self):
         try:
             if getattr(self, "chime_sound", None) is not None:
+                self.chime_sound.set_volume(0.12 if self.current_emotion == "whisper" else 0.38)
                 self.chime_sound.play()
+                self.last_speech_end_time = time.time()
         except Exception:
             pass
 
@@ -526,6 +620,15 @@ class JarvisVoiceMouth:
 
     def _prepare_loading_voice_cache(self):
         os.makedirs(LOADING_CACHE_DIR, exist_ok=True)
+        if os.path.isdir(LEGACY_LOADING_CACHE_DIR) and os.path.abspath(LEGACY_LOADING_CACHE_DIR) != os.path.abspath(LOADING_CACHE_DIR):
+            for fn in os.listdir(LEGACY_LOADING_CACHE_DIR):
+                src_c = os.path.join(LEGACY_LOADING_CACHE_DIR, fn)
+                dst_c = os.path.join(LOADING_CACHE_DIR, fn)
+                if os.path.isfile(src_c) and not os.path.exists(dst_c):
+                    try:
+                        shutil.copy2(src_c, dst_c)
+                    except Exception:
+                        pass
         print("⚡ [Loading Screen Audio] Verifying instant 'Reflex Voice & HUD Chime' cache...")
         loop = asyncio.new_event_loop()
         for mood, phrases in LOADING_PHRASES.items():
@@ -562,14 +665,13 @@ class JarvisVoiceMouth:
         loop.close()
 
     async def _synthesize_with_retry(self, text: str, out_path: str, rate_str: str, pitch_str: str) -> bool:
-        for _ in range(2):
-            try:
-                communicate = edge_tts.Communicate(text, self.voice_name, rate=rate_str, pitch=pitch_str)
-                await asyncio.wait_for(communicate.save(out_path), timeout=6.0)
-                if os.path.exists(out_path) and os.path.getsize(out_path) > 256:
-                    return True
-            except Exception:
-                await asyncio.sleep(0.1)
+        try:
+            communicate = edge_tts.Communicate(text, self.voice_name, rate=rate_str, pitch=pitch_str)
+            await asyncio.wait_for(communicate.save(out_path), timeout=3.5)
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 256:
+                return True
+        except Exception:
+            pass
         return False
 
     def stop_immediately(self):
@@ -686,6 +788,7 @@ class JarvisVoiceMouth:
                     self.is_waiting_for_brain = False
                     self.audio_file_queue.put((gen_id, final_audio_path, sentence, vol, is_temp_file))
                 else:
+                    self.is_waiting_for_brain = False
                     if os.path.exists(tmp_mp3) and (is_temp_file or os.path.getsize(tmp_mp3) <= 256):
                         try:
                             os.remove(tmp_mp3)
@@ -773,6 +876,7 @@ class JarvisVoicePlugin:
         external_command_handler: Callable[[str, int, str], None] | None = None,
         cancel_turn_callback: Callable[[], None] | None = None,
         model_name: str | None = None,
+        on_standby_callback: Callable[[], None] | None = None,
     ):
         self.model_name = model_name or DEFAULT_OLLAMA_MODEL
         self.bio_guard = IndustrialNeuralVoiceGuard(wake_threshold=0.32, live_threshold=0.26)
@@ -780,6 +884,7 @@ class JarvisVoicePlugin:
         self.mouth = JarvisVoiceMouth(bio_guard=self.bio_guard)
         self.external_command_handler = external_command_handler
         self.cancel_turn_callback = cancel_turn_callback
+        self.on_standby_callback = on_standby_callback
 
         self.audio_queue = queue.Queue()
         self.live_session_active = False
@@ -791,9 +896,17 @@ class JarvisVoicePlugin:
         self.ambient_rms = max(0.0020, self.bio_guard.noise_floor)
         self.conversation_history: deque = deque(maxlen=6)
 
-        print("[STT Init] Loading faster-whisper ('base.en' int8) with Zero-Lag Sync...")
-        self.whisper = WhisperModel("base.en", device="cpu", compute_type="int8", cpu_threads=4)
-        print("[STT Ready] faster-whisper loaded.")
+        self.groq_api_key = _load_env_key("GROQ_API_KEY")
+        self.groq_stt_disabled = False
+        self.groq_cooldown_until = 0.0
+        self.groq_cooldown_sec = 20.0 * 60.0
+        self._whisper_lock = threading.Lock()
+        self.whisper = None
+
+        if self.groq_api_key:
+            print("[STT Ready] Groq 'whisper-large-v3-turbo' primary (local faster-whisper lazy standby).")
+        else:
+            print("[STT Ready] No GROQ_API_KEY found — local faster-whisper ('base.en') will lazy-load on first command.")
 
     def _flush_audio_queue(self):
         """Drains stale queued audio frames so repeated commands don't pile up in a burst."""
@@ -832,21 +945,55 @@ class JarvisVoicePlugin:
             print("\n🔌 [Voice Module RE-ATTACHED] Hands-Free Biometric Voice Active!")
         return not self.detached
 
-    def _transcribe_clip(self, raw_audio_np: np.ndarray, is_barge_in: bool = False) -> str:
-        boosted_audio = trim_and_normalize_speech(raw_audio_np, self.ambient_rms)
+    def _ensure_local_whisper(self):
+        if self.whisper is None:
+            with self._whisper_lock:
+                if self.whisper is None:
+                    print("[STT Fallback] Loading local faster-whisper ('base.en' int8)...")
+                    from faster_whisper import WhisperModel
+                    self.whisper = WhisperModel("base.en", device="cpu", compute_type="int8", cpu_threads=4)
+                    print("[STT Ready] Local faster-whisper loaded.")
+        return self.whisper
+
+    def _build_stt_prompt(self) -> str:
         try:
             from idle_coach import get_extra_vocab
             extra = get_extra_vocab()
         except Exception:
             extra = ""
-        prompt = f"{INDIAN_ACCENT_PROMPT} {extra}".strip() if extra else INDIAN_ACCENT_PROMPT
+        return f"{INDIAN_ACCENT_PROMPT} {extra}".strip() if extra else INDIAN_ACCENT_PROMPT
 
-        segments, _ = self.whisper.transcribe(
+    def _transcribe_groq(self, wav_bytes: bytes, prompt: str) -> str:
+        res = requests.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {self.groq_api_key}"},
+            files={"file": ("speech.wav", wav_bytes, "audio/wav")},
+            data={
+                "model": "whisper-large-v3-turbo",
+                "language": "en",
+                "prompt": prompt,
+                "temperature": "0.0",
+            },
+            timeout=5.0,
+        )
+        if res.status_code == 429:
+            self.groq_cooldown_until = time.monotonic() + self.groq_cooldown_sec
+            raise RuntimeError("Groq quota/rate limit (HTTP 429) — cooling down 20m, falling back to local faster-whisper")
+        if res.status_code in (401, 402, 403):
+            self.groq_stt_disabled = True
+            raise RuntimeError(f"Groq STT disabled for session (HTTP {res.status_code}) — falling back to local faster-whisper")
+        if res.status_code != 200:
+            raise RuntimeError(f"Groq HTTP {res.status_code} — falling back to local faster-whisper")
+        return str(res.json().get("text") or "").strip()
+
+    def _transcribe_local(self, boosted_audio: np.ndarray, prompt: str) -> str:
+        model = self._ensure_local_whisper()
+        segments, _ = model.transcribe(
             boosted_audio,
             language="en",
             initial_prompt=prompt,
             beam_size=1,
-            vad_filter=not is_barge_in,
+            vad_filter=True,
             vad_parameters=dict(min_silence_duration_ms=220, speech_pad_ms=120),
             condition_on_previous_text=False,
             temperature=0.0,
@@ -856,8 +1003,10 @@ class JarvisVoicePlugin:
             if seg.no_speech_prob > 0.55 or seg.avg_logprob < -0.95 or seg.compression_ratio > 2.2:
                 continue
             valid_parts.append(seg.text.strip())
+        return " ".join(valid_parts).strip()
 
-        text = " ".join(valid_parts).strip()
+    def _postprocess_transcript(self, raw_text: str) -> str:
+        text = (raw_text or "").strip()
         if not text:
             return ""
         for pat in WAKE_WORD_PATTERNS:
@@ -870,6 +1019,26 @@ class JarvisVoicePlugin:
         if len(words) >= 6 and len(set(words)) <= 3:
             return ""
         return text
+
+    def _transcribe_clip(self, raw_audio_np: np.ndarray, is_barge_in: bool = False) -> str:
+        prep = prepare_speech_wav(raw_audio_np, self.ambient_rms)
+        if prep is None:
+            return ""
+        wav_bytes, boosted_audio, _ = prep
+        prompt = self._build_stt_prompt()
+
+        raw_text = ""
+        use_groq = bool(self.groq_api_key) and not self.groq_stt_disabled and (time.monotonic() >= self.groq_cooldown_until)
+        if use_groq:
+            try:
+                raw_text = self._transcribe_groq(wav_bytes, prompt)
+            except Exception as e:
+                print(f"⚠️  [STT Fallback] {e}")
+                raw_text = self._transcribe_local(boosted_audio, prompt)
+        else:
+            raw_text = self._transcribe_local(boosted_audio, prompt)
+
+        return self._postprocess_transcript(raw_text)
 
     def _stream_standalone_qwen(self, user_text: str, turn_emotion: str):
         gen_id = self.mouth.start_new_turn(play_loading_phrase=False, emotion=turn_emotion)
@@ -977,8 +1146,9 @@ class JarvisVoicePlugin:
                 time.sleep(0.04)
 
         if cal_frames:
-            echo_audio = np.concatenate(cal_frames)
-            rms_vals = [float(np.sqrt(np.mean(f ** 2))) for f in cal_frames if np.sqrt(np.mean(f ** 2)) > self.ambient_rms * 1.2]
+            voiced_frames = [f for f in cal_frames if float(np.sqrt(np.mean(f ** 2))) > self.ambient_rms * 1.2]
+            echo_audio = np.concatenate(voiced_frames if voiced_frames else cal_frames)
+            rms_vals = [float(np.sqrt(np.mean(f ** 2))) for f in voiced_frames]
             if rms_vals:
                 self.mouth.echo_rms_baseline = float(np.percentile(rms_vals, 85))
                 self.mouth.echo_rms_max = float(np.percentile(rms_vals, 96))
@@ -1047,7 +1217,7 @@ class JarvisVoicePlugin:
                     if self.mouth.is_speaking:
                         was_jarvis_speaking = True
                     in_barge_in_capture = False
-                    if self.mouth.is_speaking and (time.time() - self.mouth.speech_start_time) < 0.22:
+                    if self.mouth.is_speaking and (time.time() - self.mouth.speech_start_time) < 0.30:
                         continue
 
                     barge_trigger = max(0.011, self.mouth.echo_rms_baseline * 1.32, self.ambient_rms * 2.5)
@@ -1059,9 +1229,13 @@ class JarvisVoicePlugin:
                     else:
                         barge_active_blocks = 0
 
-                    if barge_active_blocks >= 3:
-                        test_clip = np.concatenate(list(pre_roll)[-5:])
-                        should_stop, u_sim, _ = self.bio_guard.check_barge_in_fast(test_clip)
+                    req_barge_blocks = 5 if self.mouth.is_speaking else 8
+                    if barge_active_blocks >= req_barge_blocks:
+                        test_clip = np.concatenate(list(pre_roll)[-8:])
+                        should_stop, u_sim, _ = self.bio_guard.check_barge_in_fast(
+                            test_clip,
+                            strict=not self.mouth.is_speaking,
+                        )
                         if should_stop:
                             if self.cancel_turn_callback:
                                 self.cancel_turn_callback()
@@ -1126,19 +1300,16 @@ class JarvisVoicePlugin:
                 elif speaking_blocks > 0:
                     speech_buffer.append(block)
                     silence_blocks += 1
-                    if silence_blocks >= 7:
+                    if silence_blocks >= 12:
                         if 4 <= speaking_blocks <= 180:
                             full_audio = np.concatenate(speech_buffer)
                             t0 = time.perf_counter()
-                            if in_barge_in_capture:
-                                is_authorized, sim_score = True, barge_in_sim_score
-                            else:
-                                is_authorized, sim_score, _ = self.bio_guard.verify_speaker(
-                                    full_audio,
-                                    has_wake_word=False,
-                                    in_live_session=self.live_session_active,
-                                    is_post_barge_in=False,
-                                )
+                            is_authorized, sim_score, _ = self.bio_guard.verify_speaker(
+                                full_audio,
+                                has_wake_word=False,
+                                in_live_session=self.live_session_active,
+                                is_post_barge_in=in_barge_in_capture,
+                            )
 
                             if is_authorized:
                                 sys.stdout.write("\r[Jarvis] ⚡ Decoding your command...\r")
@@ -1172,8 +1343,13 @@ class JarvisVoicePlugin:
 
         print(f"🎙️ [You ({stt_ms:.0f}ms | Neural-Match: {sim_score:.2f})]: \"{text}\"")
 
-        if any(p in tl_clean for p in ["go to sleep", "standby", "just stand by", "pause session", "stop listening"]):
+        if any(p in tl_clean for p in ["go to sleep", "standby", "stand by", "just stand by", "pause session", "stop listening"]):
             self.live_session_active = False
+            if callable(self.on_standby_callback):
+                try:
+                    self.on_standby_callback()
+                except Exception:
+                    pass
             self.mouth.speak_non_blocking("Going on standby, sir. Call my name or press Control Alt J anytime.")
             return
 

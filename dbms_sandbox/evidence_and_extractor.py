@@ -266,7 +266,7 @@ def _parse_candidate_json(raw_text: str) -> list[dict]:
     if isinstance(parsed, dict):
         parsed = parsed["candidates"] if isinstance(parsed.get("candidates"), list) else [parsed]
     if not isinstance(parsed, list):
-        raise ValueError("Extractor response must be a JSON array.")
+        return []
     return [c for c in parsed if isinstance(c, dict)]
 
 
@@ -279,7 +279,10 @@ class IdleMemoryExtractor:
         hardware_probe: Callable[[], dict] | None = None,
         min_idle_seconds: float = 15.0,
         max_ram_percent: float = 90.0,
-        heavy_app_blocklist: tuple[str, ...] = ("blender.exe",),
+        heavy_app_blocklist: tuple[str, ...] = (
+            "blender.exe", "obs64.exe", "premiere.exe", "resolve.exe",
+            "afterfx.exe", "unreal.exe", "androidstudio64.exe", "studio64.exe",
+        ),
         model_name: str = DEFAULT_EXTRACTOR_MODEL,
         num_ctx: int = 3584,
         max_attempts: int = 3,
@@ -298,6 +301,7 @@ class IdleMemoryExtractor:
 
         self._last_activity = time.monotonic()
         self._stop_event = threading.Event()
+        self._extract_lock = threading.Lock()
         self._thread: threading.Thread | None = None
 
     def mark_user_active(self) -> None:
@@ -386,10 +390,10 @@ class IdleMemoryExtractor:
             "stream": False,
             "keep_alive": -1,
             "options": {"temperature": 0.1, "num_ctx": self.num_ctx, "num_predict": 512},
-            "think": "none",
+            "think": False,
         }
         res = requests.post(f"{OLLAMA_BASE}/api/chat", json=payload, timeout=45)
-        if res.status_code == 400 and "think" in payload:
+        if res.status_code == 400 and "think" in res.text.lower():
             payload.pop("think", None)
             res = requests.post(f"{OLLAMA_BASE}/api/chat", json=payload, timeout=45)
         res.raise_for_status()
@@ -397,6 +401,10 @@ class IdleMemoryExtractor:
 
     def process_pending_once(self, force_idle: bool = False, max_items: int = 3) -> dict:
         """Processes up to `max_items` queued turns if hardware & safety switches permit."""
+        with self._extract_lock:
+            return self._process_pending_once_locked(force_idle=force_idle, max_items=max_items)
+
+    def _process_pending_once_locked(self, force_idle: bool = False, max_items: int = 3) -> dict:
         safe, reason = self.is_safe_to_extract(force_idle=force_idle)
         if not safe:
             return {"status": "paused", "reason": reason, "processed": 0, "stored": 0, "blocked_secrets": 0}
@@ -548,11 +556,15 @@ class IdleMemoryExtractor:
         self._stop_event.clear()
 
         def _loop():
+            last_warn_ts = 0.0
             while not self._stop_event.is_set():
                 try:
                     self.process_pending_once(force_idle=False, max_items=2)
-                except Exception:
-                    pass
+                except Exception as e:
+                    now = time.monotonic()
+                    if (now - last_warn_ts) >= 60.0:
+                        last_warn_ts = now
+                        print(f"⚠️  [Idle Extractor Warning] {e}")
                 self._stop_event.wait(timeout=poll_sec)
 
         self._thread = threading.Thread(target=_loop, daemon=True, name="JarvisIdleExtractor")

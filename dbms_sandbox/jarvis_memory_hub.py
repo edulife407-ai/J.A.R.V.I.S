@@ -498,7 +498,7 @@ class JarvisMemoryHub:
 
     def execute_memory_tool(self, tool_name: str, args: dict) -> str:
         if tool_name == "remember_fact":
-            fact = str(args.get("fact") or "").strip()
+            fact = str(args.get("fact") or args.get("content") or "").strip()
             if len(fact) < 3:
                 return "ERROR: Nothing to remember."
             if contains_secret(fact):

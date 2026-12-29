@@ -30,7 +30,27 @@ OLLAMA_BASE = "http://127.0.0.1:11434"
 DEFAULT_LOCAL_MODEL = "SparkLLM/Spark-X2.6-4B:q4_k_m"
 GROQ_WALL_MODELS = ["llama-3.3-70b-versatile", "openai/gpt-oss-20b"]
 CEREBRAS_WALL_MODELS = ["qwen-3.8-27b", "gpt-oss-120b"]
-CLOUD_WALL_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"]
+CLOUD_WALL_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+
+
+def _cloud_is_disabled(provider: str) -> bool:
+    try:
+        if SERVER_DIR not in sys.path:
+            sys.path.insert(0, SERVER_DIR)
+        from idle_coach import is_cloud_provider_disabled
+        return is_cloud_provider_disabled(provider)
+    except Exception:
+        return False
+
+
+def _cloud_mark_disabled(provider: str, reason: str = "") -> None:
+    try:
+        if SERVER_DIR not in sys.path:
+            sys.path.insert(0, SERVER_DIR)
+        from idle_coach import mark_cloud_provider_disabled
+        mark_cloud_provider_disabled(provider, reason)
+    except Exception:
+        pass
 
 VALID_ROUTES = {"chat", "os", "file", "web", "tracker", "memory", "schedule", "gui"}
 
@@ -39,27 +59,33 @@ Turn the user's command into an ordered JSON list of atomic steps AND assign the
 
 AVAILABLE ROUTES (pick exactly one per step):
 - "chat": general conversation, explanations, math/JEE doubts, or questions about current time/battery/CPU/RAM/GPU/open apps/tabs/remembered facts (NO tools needed).
-- "os": open/close/focus desktop apps or websites, browser tabs/back/forward, window layout, video fullscreen/theater/next/previous, volume/media, brightness/dark mode, bluetooth/wifi, run terminal commands, lock/sleep/shutdown, undo.
+- "os": open/close/focus desktop apps or websites, browser tab operations (open a new tab, close tab, switch tab, back/forward), window layout, video fullscreen/theater/next/previous, volume/media, brightness/dark mode, bluetooth/wifi, run terminal commands, lock/sleep/shutdown, undo. NEVER route browser tabs to "gui".
 - "file": search/find/list/read/write/create/copy/move/delete files or folders, check disk space.
 - "web": live internet facts (AQI, weather, news, scores, current prices via silent web_search), YouTube/Google search, sending/drafting Gmail when an email address is given, scroll page, add to cart, read screen text.
 - "tracker": JEE exams, syllabus chapters, coding/hardware project tasks, daily briefing, hardware status report.
 - "memory": remember or forget personal facts/preferences.
 - "schedule": set, list, or cancel timed reminders or schedules.
-- "gui": on-screen UI control inside apps/sites (clicking a specific video/link, Spotify playlists/playing/queuing songs, typing into Gemini or web chat boxes, clicking/filtering on Amazon/Flipkart, reading/replying inside Gmail UI).
+- "gui": on-screen UI clicks/typing INSIDE web pages or apps (clicking a specific video/link/result on screen, Spotify playlists/playing/queuing songs, typing into Gemini/web chat, Amazon/Flipkart filters, reading/replying in Gmail UI). NEVER use for opening/closing/switching browser tabs.
 
 RULES:
 1. Resolve self-corrections ("open notepad, wait no, open calculator" -> keep ONLY "Open calculator").
 2. Keep a single atomic UI or email action in ONE step — NEVER split "type X and click Send" into 2 steps, and keep "send email to a@b.com subject X body Y" as ONE "web" step.
 3. For multi-part GUI flows (e.g. play song A then search & queue song B on Spotify), split into clean sequential "gui" steps (1 clear sub-goal per step).
 4. Keep explicit intent phrasing intact ("Remember that ...", "Forget ... from memory", "Remind me ...").
-5. If CONTEXT is given (user replying to a question like "the first one" or "yes overwrite"), keep the route from CONTEXT.
+5. Use CONTEXT (ACTIVE_WINDOW, OPEN_TABS, RECENT_TURNS) to resolve pronouns and follow-ups ("play the part one", "that video", "it is not done yet", "close that tab") using the active app/site instead of inventing unrelated apps or vague questions. Keep AWAITING_REPLY_ROUTE only when answering or correcting the prior turn. Browser tab commands ("open a new tab", "close tab", "switch tab") ALWAYS route to "os".
 6. Return ONLY valid JSON (no markdown, no explanation):
 {"steps": [{"step": 1, "task": "Clean atomic task", "route": "os", "depends_on": null}]}
 
 """
 
 PAUSE_MARKERS = ("MULTIPLE_MATCHES", "AMBIGUOUS", "CONFIRMATION_REQUIRED", "NEEDS_USER_CHOICE", "FILE_ALREADY_EXISTS")
-ERROR_PREFIXES = ("ERROR", "FAILED", "TIMEOUT", "EXCEPTION", "NOT_FOUND", "PERMISSION_DENIED")
+ERROR_PREFIXES = ("ERROR", "FAILED", "TIMEOUT", "EXCEPTION", "PERMISSION_DENIED")
+_TAB_OS_TASK_RE = re.compile(
+    r"^(?:(?:please|just|say|to\s+say)\s+)*(?:(?:open\s+(?:a\s+)?)?new\s+tab|"
+    r"(?:go\s+to|switch\s+to)\s+(?:the\s+)?(?:next|prev(?:ious)?|left|right)\s+tab|"
+    r"close\s+(?:this|current|the\s+current|next|prev(?:ious)?)\s+tab)\s*$",
+    flags=re.I,
+)
 
 
 def _utc_now() -> str:
@@ -126,6 +152,8 @@ def _parse_steps_json(raw_text: str, fallback_cmd: str, default_route: str = "ch
         route = str(item.get("route") or fallback_r).strip().lower()
         if route not in VALID_ROUTES:
             route = fallback_r
+        if route == "gui" and _TAB_OS_TASK_RE.match(task):
+            route = "os"
         dep = item.get("depends_on")
         if dep is None:
             dep_val = None
@@ -243,7 +271,7 @@ class IntentWall:
     # ------------------------------------------------------------------
     def _call_openai_compat_plan(self, url: str, api_key: str, models: list[str], prompt: str, fallback_cmd: str, label: str) -> list[dict]:
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        last_err = None
+        errors: list[str] = []
         for model_name in models:
             payload = {
                 "model": model_name,
@@ -252,7 +280,9 @@ class IntentWall:
                 "max_tokens": 420,
                 "response_format": {"type": "json_object"},
             }
-            if "qwen" in model_name.lower():
+            if "gpt-oss" in model_name.lower():
+                payload["reasoning_effort"] = "low"
+            elif "qwen" in model_name.lower():
                 payload["reasoning_effort"] = "none"
             try:
                 res = requests.post(url, headers=headers, json=payload, timeout=5)
@@ -263,7 +293,7 @@ class IntentWall:
                 if res.status_code in (401, 403):
                     raise PermissionError(f"{label}/{model_name} HTTP {res.status_code}: {res.text[:90]}")
                 if res.status_code != 200:
-                    last_err = f"{label}/{model_name} HTTP {res.status_code}: {res.text[:90]}"
+                    errors.append(f"{label}/{model_name} HTTP {res.status_code}: {res.text[:90]}")
                     continue
                 content = (res.json()["choices"][0]["message"].get("content") or "").strip()
                 # Validate JSON before accepting so empty reasoning replies fall through cleanly
@@ -271,14 +301,14 @@ class IntentWall:
             except PermissionError:
                 raise
             except Exception as e:
-                last_err = f"{label}/{model_name}: {e}"
-        raise RuntimeError(last_err or f"{label} failed")
+                errors.append(f"{label}/{model_name}: {e}")
+        raise RuntimeError(" ; ".join(errors) or f"{label} failed")
 
     def _default_cloud_plan(self, raw_command: str, context_hint: str = "") -> list[dict]:
         prompt = self._build_prompt(raw_command, context_hint)
         errors: list[str] = []
 
-        if self.groq_api_key:
+        if self.groq_api_key and not _cloud_is_disabled("groq"):
             try:
                 return self._call_openai_compat_plan(
                     "https://api.groq.com/openai/v1/chat/completions",
@@ -286,11 +316,12 @@ class IntentWall:
                 )
             except PermissionError as e:
                 self.groq_api_key = ""
+                _cloud_mark_disabled("groq", str(e))
                 errors.append(f"{e} (disabled for session)")
             except Exception as e:
                 errors.append(str(e))
 
-        if self.cerebras_api_key:
+        if self.cerebras_api_key and not _cloud_is_disabled("cerebras"):
             try:
                 return self._call_openai_compat_plan(
                     "https://api.cerebras.ai/v1/chat/completions",
@@ -298,32 +329,34 @@ class IntentWall:
                 )
             except PermissionError as e:
                 self.cerebras_api_key = ""
+                _cloud_mark_disabled("cerebras", str(e))
                 errors.append(f"{e} (disabled for session)")
             except Exception as e:
                 errors.append(str(e))
 
-        if self.gemini_api_key:
+        if self.gemini_api_key and not _cloud_is_disabled("gemini"):
             payload = {
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
             }
-            last_err = None
+            gem_errors: list[str] = []
             for model_name in CLOUD_WALL_MODELS:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={self.gemini_api_key}"
                 try:
                     res = requests.post(url, json=payload, timeout=6)
                     if res.status_code in (401, 403):
                         self.gemini_api_key = ""
-                        last_err = f"gemini/{model_name} HTTP {res.status_code}: {res.text[:90]} (disabled for session)"
+                        _cloud_mark_disabled("gemini", f"HTTP {res.status_code}")
+                        gem_errors.append(f"gemini/{model_name} HTTP {res.status_code}: {res.text[:90]} (disabled for session)")
                         break
                     if res.status_code != 200:
-                        last_err = f"gemini/{model_name} HTTP {res.status_code}: {res.text[:90]}"
+                        gem_errors.append(f"gemini/{model_name} HTTP {res.status_code}: {res.text[:90]}")
                         continue
                     raw = res.json()["candidates"][0]["content"]["parts"][0]["text"]
                     return _parse_steps_json(raw, raw_command)
                 except Exception as e:
-                    last_err = f"gemini/{model_name}: {e}"
-            errors.append(last_err or "gemini failed")
+                    gem_errors.append(f"gemini/{model_name}: {e}")
+            errors.append(" ; ".join(gem_errors) or "gemini failed")
 
         if not errors:
             raise RuntimeError("No cloud API key set (GROQ_API_KEY / CEREBRAS_API_KEY / GEMINI_API_KEY)")
@@ -690,6 +723,11 @@ if __name__ == "__main__":
             assert len(calls) == 1 and w.cerebras_api_key == ""
         finally:
             requests.post = orig_post
+            try:
+                from idle_coach import DISABLED_CLOUD_PROVIDERS
+                DISABLED_CLOUD_PROVIDERS.discard("cerebras")
+            except Exception:
+                pass
 
         print("✅ IntentWall router, migration & 401 short-circuit self-check passed!")
     finally:

@@ -155,6 +155,13 @@ class JarvisDB:
 
     def verify_integrity(self, target_db_path: str | None = None) -> dict:
         path = target_db_path or self.db_path
+        if not os.path.isfile(path):
+            return {
+                "ok": False,
+                "integrity_check": ["missing_file"],
+                "foreign_key_violations": 0,
+                "journal_mode": "unknown",
+            }
         conn = sqlite3.connect(path, timeout=10.0)
         try:
             conn.execute("PRAGMA foreign_keys = ON;")
@@ -179,13 +186,30 @@ class JarvisDB:
         safe_tag = "".join(c for c in tag if c.isalnum() or c in ("_", "-")) or "backup"
         dest_path = os.path.join(self.backup_dir, f"jarvis_{safe_tag}_{stamp}.sqlite3")
 
-        src = sqlite3.connect(self.db_path, timeout=10.0)
-        dst = sqlite3.connect(dest_path)
+        src = None
+        dst = None
         try:
+            src = sqlite3.connect(self.db_path, timeout=10.0)
+            dst = sqlite3.connect(dest_path)
             src.backup(dst)
+        except Exception:
+            if dst is not None:
+                try:
+                    dst.close()
+                except Exception:
+                    pass
+                dst = None
+            if os.path.exists(dest_path):
+                try:
+                    os.remove(dest_path)
+                except OSError:
+                    pass
+            raise
         finally:
-            dst.close()
-            src.close()
+            if dst is not None:
+                dst.close()
+            if src is not None:
+                src.close()
 
         check = self.verify_integrity(dest_path)
         return {

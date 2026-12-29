@@ -10,6 +10,7 @@ import os
 import re
 import json
 import sqlite3
+from datetime import datetime
 
 from db_engine import JarvisDB, utc_now, new_id, SANDBOX_DIR
 
@@ -181,6 +182,15 @@ class MemoryManager:
         if conf < PROVISIONAL_THRESHOLD and not user_approved:
             return {"decision": "discarded_low_confidence", "reason": f"Confidence {conf:.2f} < {PROVISIONAL_THRESHOLD:.2f}."}
 
+        clean_exp = None
+        if expires_at is not None and str(expires_at).strip():
+            raw_exp = str(expires_at).strip()
+            try:
+                datetime.fromisoformat(raw_exp.replace("Z", "+00:00"))
+            except ValueError:
+                return {"decision": "rejected", "reason": f"Invalid expires_at ISO-8601 timestamp '{raw_exp}'."}
+            clean_exp = raw_exp
+
         target_status = "active" if (conf >= AUTO_STORE_THRESHOLD or user_approved) else "provisional"
         nkey = normalize_key(normalized_key or subject, clean_content)
         now = utc_now()
@@ -201,7 +211,7 @@ class MemoryManager:
                     """
                     SELECT id, content, confidence, status
                     FROM memories
-                    WHERE normalized_key = ? AND status IN ('active', 'provisional')
+                    WHERE normalized_key = ? AND status IN ('active', 'provisional', 'disputed')
                     ORDER BY updated_at DESC
                     """,
                     (nkey,),
@@ -243,7 +253,7 @@ class MemoryManager:
                     """,
                     (
                         mid, k, subject, clean_content, nkey, source_message_id, source_event_id,
-                        conf, sens, final_status, now, expires_at, now, now, meta_str,
+                        conf, sens, final_status, now, clean_exp, now, now, meta_str,
                     ),
                 )
 
@@ -456,48 +466,77 @@ class MemoryManager:
             return []
 
     def resolve_review(self, mem_id: str, approve: bool, actor: str = "user_cli") -> str:
-        """Approves or dismisses a provisional/disputed memory with safe SQLite error handling."""
+        """Approves or dismisses a provisional/disputed memory atomically."""
         if not self._use_memory_db():
             return "Memory DB persistence is OFF."
+        now = utc_now()
         try:
             with self.db.connect() as conn:
                 row = conn.execute(
                     "SELECT id, status, normalized_key, content FROM memories WHERE id = ?",
                     (mem_id,),
                 ).fetchone()
-            if not row:
-                return f"Memory '{mem_id}' not found."
+                if not row:
+                    return f"Memory '{mem_id}' not found."
 
-            nkey = row["normalized_key"]
-            if approve:
-                if not self.update_memory_status(mem_id, "active", actor=actor):
-                    return f"Could not approve '{mem_id}'."
-                superseded = 0
-                if nkey:
-                    with self.db.connect() as conn:
+                nkey = row["normalized_key"]
+                if approve:
+                    conn.execute(
+                        "UPDATE memories SET status = 'active', updated_at = ? WHERE id = ?",
+                        (now, mem_id),
+                    )
+                    self._write_audit(
+                        conn, actor, "status_active", mem_id,
+                        row["status"], "active", row["content"][:120],
+                    )
+                    superseded = 0
+                    if nkey:
                         others = conn.execute(
-                            "SELECT id FROM memories WHERE normalized_key = ? AND id != ? AND status IN ('active', 'disputed')",
+                            "SELECT id, status, content FROM memories WHERE normalized_key = ? AND id != ? AND status IN ('active', 'disputed')",
                             (nkey, mem_id),
                         ).fetchall()
-                    for o in others:
-                        if self.update_memory_status(o["id"], "superseded", actor=actor):
+                        for o in others:
+                            conn.execute(
+                                "UPDATE memories SET status = 'superseded', updated_at = ? WHERE id = ?",
+                                (now, o["id"]),
+                            )
+                            self._write_audit(
+                                conn, actor, "status_superseded", o["id"],
+                                o["status"], "superseded", o["content"][:120],
+                            )
                             superseded += 1
-                extra = f" (superseded {superseded} conflicting row(s))" if superseded else ""
-                return f"✅ Approved [{mem_id}] -> active{extra}."
+                    self.switchboard.record_success("ENABLE_LONG_TERM_MEMORY")
+                    extra = f" (superseded {superseded} conflicting row(s))" if superseded else ""
+                    return f"✅ Approved [{mem_id}] -> active{extra}."
 
-            was_disputed = row["status"] == "disputed"
-            if not self.update_memory_status(mem_id, "deleted", actor=actor):
-                return f"Could not dismiss '{mem_id}'."
-            restored = ""
-            if was_disputed and nkey:
-                with self.db.connect() as conn:
+                was_disputed = row["status"] == "disputed"
+                conn.execute(
+                    "UPDATE memories SET status = 'deleted', updated_at = ? WHERE id = ?",
+                    (now, mem_id),
+                )
+                self._write_audit(
+                    conn, actor, "status_deleted", mem_id,
+                    row["status"], "deleted", row["content"][:120],
+                )
+                restored = ""
+                if was_disputed and nkey:
                     peers = conn.execute(
-                        "SELECT id FROM memories WHERE normalized_key = ? AND id != ? AND status = 'disputed'",
+                        "SELECT id, status, content FROM memories WHERE normalized_key = ? AND id != ? AND status = 'disputed'",
                         (nkey, mem_id),
                     ).fetchall()
-                if len(peers) == 1 and self.update_memory_status(peers[0]["id"], "active", actor=actor):
-                    restored = f" (restored [{peers[0]['id']}] -> active)"
-            return f"🗑️  Dismissed [{mem_id}] -> deleted{restored}."
+                    if len(peers) == 1:
+                        pid = peers[0]["id"]
+                        conn.execute(
+                            "UPDATE memories SET status = 'active', updated_at = ? WHERE id = ?",
+                            (now, pid),
+                        )
+                        self._write_audit(
+                            conn, actor, "status_active", pid,
+                            peers[0]["status"], "active", peers[0]["content"][:120],
+                        )
+                        restored = f" (restored [{pid}] -> active)"
+                self.switchboard.record_success("ENABLE_LONG_TERM_MEMORY")
+                return f"🗑️  Dismissed [{mem_id}] -> deleted{restored}."
         except sqlite3.Error as e:
             self.switchboard.record_failure("ENABLE_LONG_TERM_MEMORY", str(e))
             return f"ERROR: Could not resolve '{mem_id}' right now ({e})."

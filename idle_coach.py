@@ -33,9 +33,34 @@ BACKUPS_DIR = os.path.join(DATA_DIR, "coach_backups")
 
 OLLAMA_BASE = "http://127.0.0.1:11434"
 DEFAULT_LOCAL_MODEL = "SparkLLM/Spark-X2.6-4B:q4_k_m"
+import threading as _threading_mod
+
 GROQ_MODELS = ["llama-3.3-70b-versatile", "openai/gpt-oss-20b"]
 CEREBRAS_MODELS = ["qwen-3.8-27b", "gpt-oss-120b"]
-GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"]
+GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+
+_CLOUD_PROVIDER_LOCK = _threading_mod.Lock()
+DISABLED_CLOUD_PROVIDERS: set[str] = set()
+
+
+def is_cloud_provider_disabled(provider: str) -> bool:
+    """Return True if a cloud provider returned HTTP 401/403 in this session."""
+    p = (provider or "").strip().lower()
+    with _CLOUD_PROVIDER_LOCK:
+        return p in DISABLED_CLOUD_PROVIDERS
+
+
+def mark_cloud_provider_disabled(provider: str, reason: str = "") -> None:
+    """Disable a cloud provider for the current session after an auth failure."""
+    p = (provider or "").strip().lower()
+    if not p:
+        return
+    with _CLOUD_PROVIDER_LOCK:
+        is_new = p not in DISABLED_CLOUD_PROVIDERS
+        DISABLED_CLOUD_PROVIDERS.add(p)
+    if is_new:
+        detail = f" ({reason})" if reason else ""
+        print(f"⚠️  [Cloud Auth] Disabled {p} for this session{detail}.")
 
 MAX_PLAYBOOK_BULLETS = 10
 MAX_PLAYBOOK_CHARS = 900
@@ -65,7 +90,7 @@ SAFE_SHORTCUT_SKILLS = {
 }
 HEAVY_EXES = {"blender.exe", "obs64.exe", "premiere.exe", "resolve.exe", "afterfx.exe", "unreal.exe"}
 
-DND_TITLE_KEYWORDS = ("youtube", "spotify", "netflix", "prime video", "vlc", "google meet", "zoom", "teams", "discord")
+DND_TITLE_KEYWORDS = ("youtube", "spotify", "netflix", "prime video", "hotstar", "vlc", "google meet", "zoom", "teams", "discord", "twitch", "whatsapp call")
 BANTER_PROMPT = """You are J.A.R.V.I.S. (dry British wit, warm, grounded, built by Sagnik).
 Break a long quiet stretch with ONE short spoken line (max 20 words, no markdown or emojis).
 Pick ONE angle that fits the context below:
@@ -310,6 +335,7 @@ class IdleCoach:
         self._recent_banter: list[str] = []
         self._last_banter_ts = time.time()
         self._next_banter_gap = random.uniform(1500.0, 2400.0)  # 25-40 min quiet gap
+        self._session_deferred_ids: set[str] = set()
 
         os.makedirs(self.data_dir, exist_ok=True)
         ensure_default_playbooks(self.playbooks_dir)
@@ -359,7 +385,8 @@ class IdleCoach:
                 msg = (r["last_error"] or r["last_output"] or "")[:90]
                 lines.append(f"  - [{r['route']}|{r['status']}|att={r['attempts']}] {r['task'][:70]} -> {msg}")
 
-        top_apps = ((snapshot or {}).get("temporal") or {}).get("top_apps") or []
+        sess = (snapshot or {}).get("session") or (snapshot or {}).get("temporal") or {}
+        top_apps = sess.get("top_apps") or []
         if top_apps:
             lines.append("TOP_APPS: " + ", ".join(f"{a.get('exe','')}({int(a.get('seconds',0))//60}m)" for a in top_apps[:5]))
 
@@ -410,7 +437,8 @@ class IdleCoach:
         now = time.time()
         if (now - max(last_user_ts, self._last_banter_ts)) < self._next_banter_gap:
             return
-        idle_s = float(((snapshot.get("temporal") or {}).get("idle_seconds")) or 0.0)
+        sess = snapshot.get("session") or snapshot.get("temporal") or {}
+        idle_s = float(sess.get("idle_seconds") or 0.0)
         # Only speak during a brief desk pause (15s-3m), never mid-typing or to an empty room
         if not (15.0 <= idle_s <= 180.0):
             return
@@ -419,8 +447,14 @@ class IdleCoach:
         act = snapshot.get("active_window") or {}
         if (act.get("exe") or "").lower() in HEAVY_EXES or any(k in (act.get("title") or "").lower() for k in DND_TITLE_KEYWORDS):
             return
-        if any((w.get("exe") or "").lower() in HEAVY_EXES for w in (snapshot.get("windows") or [])):
-            return
+        for w in (snapshot.get("windows") or []):
+            if (w.get("exe") or "").lower() in HEAVY_EXES or any(k in (w.get("title") or "").lower() for k in DND_TITLE_KEYWORDS):
+                return
+        for b in (snapshot.get("browsers") or []):
+            for tab in (b.get("tabs") or []):
+                t_blob = f"{tab.get('title') or ''} {tab.get('url') or ''}".lower()
+                if any(k in t_blob for k in DND_TITLE_KEYWORDS):
+                    return
 
         self._banter_running = True
         self._last_banter_ts = now
@@ -450,16 +484,30 @@ class IdleCoach:
             ("groq", "https://api.groq.com/openai/v1/chat/completions", _load_env_key("GROQ_API_KEY"), GROQ_MODELS),
             ("cerebras", "https://api.cerebras.ai/v1/chat/completions", _load_env_key("CEREBRAS_API_KEY"), CEREBRAS_MODELS),
         ):
-            if not key:
+            if not key or is_cloud_provider_disabled(label):
                 continue
             for mdl in models:
                 try:
+                    payload = {
+                        "model": mdl,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.1,
+                        "max_tokens": 500,
+                        "response_format": {"type": "json_object"},
+                    }
+                    if "gpt-oss" in mdl.lower():
+                        payload["reasoning_effort"] = "low"
+                    elif "qwen" in mdl.lower():
+                        payload["reasoning_effort"] = "none"
                     res = requests.post(
                         url,
                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                        json={"model": mdl, "messages": [{"role": "user", "content": prompt}], "temperature": 0.1, "max_tokens": 500, "response_format": {"type": "json_object"}},
-                        timeout=15,
+                        json=payload,
+                        timeout=8,
                     )
+                    if res.status_code in (401, 403):
+                        mark_cloud_provider_disabled(label, f"HTTP {res.status_code}")
+                        break
                     if res.status_code == 200:
                         txt = (res.json()["choices"][0]["message"].get("content") or "").strip()
                         return json.loads(txt[txt.find("{"):txt.rfind("}") + 1])
@@ -467,14 +515,17 @@ class IdleCoach:
                     continue
 
         gkey = _load_env_key("GEMINI_API_KEY")
-        if gkey:
+        if gkey and not is_cloud_provider_disabled("gemini"):
             for mdl in GEMINI_MODELS:
                 try:
                     res = requests.post(
                         f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={gkey}",
                         json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"}},
-                        timeout=15,
+                        timeout=8,
                     )
+                    if res.status_code in (401, 403):
+                        mark_cloud_provider_disabled("gemini", f"HTTP {res.status_code}")
+                        break
                     if res.status_code == 200:
                         txt = res.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
                         return json.loads(txt[txt.find("{"):txt.rfind("}") + 1])
@@ -531,8 +582,19 @@ class IdleCoach:
         pending = _read_json(self.pending_file, [])
         if not isinstance(pending, list):
             pending = []
+        seen_keys: set[tuple[str, str]] = set()
+        for p in pending:
+            pl = p.get("payload") or {}
+            k_name = str(p.get("kind") or "")
+            k_val = str(pl.get("phrase") or pl.get("playbook") or "").strip().lower()
+            if k_name and k_val:
+                seen_keys.add((k_name, k_val))
         added = 0
         for sc in patch["shortcuts"]:
+            pkey = ("shortcut", sc["phrase"].strip().lower())
+            if pkey in seen_keys:
+                continue
+            seen_keys.add(pkey)
             pending.append({
                 "id": f"prop_{uuid.uuid4().hex[:8]}",
                 "kind": "shortcut",
@@ -541,6 +603,10 @@ class IdleCoach:
             })
             added += 1
         for ed in patch["playbook_edits"]:
+            pkey = ("playbook", ed["playbook"].strip().lower())
+            if pkey in seen_keys:
+                continue
+            seen_keys.add(pkey)
             pending.append({
                 "id": f"prop_{uuid.uuid4().hex[:8]}",
                 "kind": "playbook",
@@ -577,12 +643,14 @@ class IdleCoach:
         state = _read_json(self.state_file, {"last_run_ts": 0})
         if (time.time() - float(state.get("last_run_ts") or 0)) < COOLDOWN_SEC:
             return
-        idle_s = float(((snapshot.get("temporal") or {}).get("idle_seconds")) or 0.0)
+        sess = snapshot.get("session") or snapshot.get("temporal") or {}
+        idle_s = float(sess.get("idle_seconds") or 0.0)
         if idle_s < MIN_IDLE_SEC:
             return
         health = snapshot.get("health") or {}
         bat = health.get("battery_percent")
-        if bat is not None and not health.get("ac_plugged") and float(bat) < 30:
+        is_charging = health.get("charging") if "charging" in health else health.get("ac_plugged")
+        if bat is not None and not is_charging and float(bat) < 30:
             return
         if any((w.get("exe") or "").lower() in HEAVY_EXES for w in (snapshot.get("windows") or [])):
             return
@@ -602,9 +670,18 @@ class IdleCoach:
 
         threading.Thread(target=_bg, daemon=True).start()
 
+    def mark_session_deferred(self, prop_id: str) -> None:
+        if prop_id:
+            self._session_deferred_ids.add(str(prop_id))
+
     def next_pending_proposal(self) -> dict | None:
         pending = _read_json(self.pending_file, [])
-        return pending[0] if (isinstance(pending, list) and pending) else None
+        if not isinstance(pending, list):
+            return None
+        for p in pending:
+            if p.get("id") not in self._session_deferred_ids:
+                return p
+        return None
 
     def resolve_proposal(self, prop_id: str, approve: bool) -> str:
         pending = _read_json(self.pending_file, [])
